@@ -17,6 +17,8 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { parseAllDocuments } from "yaml";
+import { buildSemanticIndex } from "./semantic.js";
+import { deploymentFacts } from "./deployment-evidence.js";
 
 const SKIP_DIRS = new Set([
   "node_modules", ".git", "dist", "build", "coverage", ".next", "vendor", "target", ".venv", "venv", "__pycache__", ".smartypants", ".turbo", ".cache",
@@ -32,8 +34,6 @@ const GENERATED = /(?:\.min\.[cm]?js|\.bundle\.js|\.chunk\.js|\.pb\.go|\.pb\.gw\
 /** Paths that show how the code is tested, documented, or demonstrated, not how it runs. */
 const AUX_SEGMENT = /^(?:examples?|samples?|demos?|fixtures?|__fixtures__|testdata|test-data|__mocks__|mocks?|e2e|tests?|testing|__tests__|spec|specs|integration[-_]?tests?|benchmarks?|benches|docs?|documentation|\.github|\.gitlab|\.circleci|\.devcontainer|fuzz|fuzzing)$/i;
 const MAX_LIST = 60000;
-const MAX_READ_PER_UNIT = 1500;
-const MAX_READ_TOTAL = 12000;
 
 const MANIFEST_NAMES = new Set(["package.json", "go.mod", "pyproject.toml", "requirements.txt", "setup.py", "Pipfile", "Cargo.toml", "pom.xml", "build.gradle", "build.gradle.kts", "Gemfile", "composer.json", "mix.exs", "pubspec.yaml", "deno.json", "deno.jsonc", "Package.swift", "project.json"]);
 const MANIFEST_EXT = /\.(?:csproj|fsproj|vbproj)$/i;
@@ -119,25 +119,33 @@ function capList(files, max) {
  * Sorted, so the same tree always gives the same list.
  */
 export function listFiles(root, max = MAX_LIST) {
-  const cached = run(root, ["ls-files", "-z", "--cached", "--recurse-submodules"]) ?? run(root, ["ls-files", "-z", "--cached"]);
+  const cached = run(root, ["ls-files", "-z", "--cached", "--stage"]);
   if (cached != null) {
-    const others = run(root, ["ls-files", "-z", "--others", "--exclude-standard"]) || "";
-    const all = [...new Set(`${cached}\0${others}`.split("\0").filter(Boolean))]
-      .filter((file) => isScannable(file) && !isGitlink(root, file))
-      .sort();
-    if (all.length) return capList(all, max);
+    const others = run(root, ["ls-files", "-z", "--others", "--exclude-standard"]);
+    if (others === null) throw new Error(`Cannot enumerate untracked source in ${root}`);
+    const candidates = new Set(others.split("\0").filter(Boolean));
+    for (const entry of cached.split("\0").filter(Boolean)) {
+      const file = entry.slice(entry.indexOf("\t") + 1);
+      if (!isScannable(file)) continue;
+      if (!entry.startsWith("160000 ")) {
+        candidates.add(file);
+      } else {
+        const submodule = path.join(root, file);
+        if (fs.existsSync(path.join(submodule, ".git")) && !fs.lstatSync(submodule).isSymbolicLink()) {
+          for (const child of listFiles(submodule, max)) candidates.add(`${file}/${child}`);
+        }
+      }
+    }
+    const base = fs.realpathSync(root);
+    const current = [...candidates].filter((file) => {
+      if (!isScannable(file)) return false;
+      const full = path.join(base, file);
+      const stat = fs.lstatSync(full, { throwIfNoEntry: false });
+      return stat?.isFile() && fs.realpathSync(full) === full;
+    });
+    return capList(current.sort(), max);
   }
   return capList(walk(root, Math.max(max * 2, MAX_LIST)).filter(isScannable).sort(), max);
-}
-
-/** An uninitialized submodule shows up as a directory entry, not a file. */
-function isGitlink(root, file) {
-  if (/\.[A-Za-z0-9]+$/.test(file) || isManifest(file)) return false;
-  try {
-    return fs.lstatSync(path.join(root, file)).isDirectory();
-  } catch {
-    return false;
-  }
 }
 
 function walk(root, max) {
@@ -387,48 +395,7 @@ function manifestInfo(file, text) {
   return info;
 }
 
-/** Route patterns; each turns a match into "VERB /path" (or null to skip). */
-const ROUTES = [
-  // Express, Fastify, Hono, Koa routers, and the like.
-  [/\b(?:app|router|server|r|api|e|g|mux|route|routes|fastify|hono|v1|v2|admin|public|private|protected|authed)\.(get|post|put|patch|delete|all)\(\s*['"`]([^'"`]+)['"`]/g, (m) => `${m[1].toUpperCase()} ${m[2]}`],
-  // FastAPI, Flask, Sanic, Litestar decorators.
-  [/@\w+\.(get|post|put|patch|delete|route|websocket|api_route)\(\s*['"]([^'"]*)['"]/g, (m) => `${m[1] === "route" || m[1] === "api_route" ? "ANY" : m[1].toUpperCase()} ${m[2] || "/"}`],
-  // Spring.
-  [/@(Get|Post|Put|Patch|Delete|Request)Mapping\(\s*(?:value\s*=\s*|path\s*=\s*)?\{?\s*"([^"]*)"/g, (m) => `${m[1] === "Request" ? "ANY" : m[1].toUpperCase()} ${m[2] || "/"}`],
-  // NestJS (the controller prefix is added below).
-  [/@(Get|Post|Put|Patch|Delete|All)\(\s*(?:['"`]([^'"`]*)['"`])?\s*[,)]/g, (m, prefix) => (prefix == null ? null : `${m[1].toUpperCase()} ${`/${[prefix, m[2]].filter(Boolean).join("/")}`.replace(/\/+/g, "/")}`)],
-  // Gin, Echo, Fiber, chi.
-  [/\.(GET|POST|PUT|PATCH|DELETE|Get|Post|Put|Patch|Delete)\(\s*"(\/[^"]*)"/g, (m) => `${m[1].toUpperCase()} ${m[2]}`],
-  // net/http, gorilla/mux; Go 1.22 patterns may carry the method.
-  [/\bHandle(?:Func)?\(\s*"((?:[A-Z]+\s+)?\/[^"]*)"/g, (m) => (/\s/.test(m[1]) ? m[1].replace(/\s+/, " ") : `ANY ${m[1]}`)],
-  // ASP.NET minimal APIs and attribute routes.
-  [/\bMap(Get|Post|Put|Patch|Delete)\(\s*"([^"]+)"/g, (m) => `${m[1].toUpperCase()} ${m[2]}`],
-  [/\[Http(Get|Post|Put|Patch|Delete)\(\s*"([^"]*)"/g, (m) => `${m[1].toUpperCase()} ${m[2] || "/"}`],
-];
-const RAILS_ROUTES = [/^\s*(get|post|put|patch|delete|match)\s+['"]([^'"]+)['"]/gm, /^\s*(resources?)\s+:(\w+)/gm];
-const DJANGO_ROUTES = /\b(?:re_)?path\(\s*r?['"]([^'"]*)['"]/g;
-
-const TABLES = [
-  [/\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`"[]?(?:\w+[`"\]]?\.[`"[]?)?([A-Za-z_]\w*)/gi, /\.(sql|[cm]?[jt]s|py|go|rb|java|kt|cs|rs|php|ex)$/i],
-  [/^model\s+([A-Z]\w*)\s*\{/gm, /\.prisma$/i],
-  [/__tablename__\s*=\s*['"](\w+)/g, /\.py$/i],
-  [/\bclass\s+(\w+)\s*\([^)]*\bmodels\.Model\b/g, /\.py$/i],
-  [/\bclass\s+(\w+)\s*\([^)]*\bSQLModel\b[^)]*\btable\s*=\s*True/g, /\.py$/i],
-  [/@(?:Entity|Table)\(\s*(?:\{\s*name:\s*)?['"](\w+)['"]/g, /\.([cm]?[jt]s|java|kt)$/i],
-  [/@Entity(?:\([^)]*\))?\s*(?:@\w+(?:\([^)]*\))?\s*)*(?:export\s+)?(?:public\s+)?(?:abstract\s+)?class\s+(\w+)/g, /\.([cm]?[jt]s|java|kt)$/i],
-  [/\bcreate_table\s+[:'"]([\w.]+)/g, /\.rb$/i],
-  [/\b(?:pg|mysql|sqlite)Table\(\s*['"](\w+)['"]/g, /\.[cm]?[jt]s$/i],
-  [/\bschema\s+"(\w+)"\s*do/g, /\.exs?$/i],
-];
-const TOPIC = /\btopics?\s*[:=]\s*\[?\s*['"]([\w.-]+)['"]|\b(?:subscribe|publish|produce|send)\(\s*\{?\s*topic\s*:\s*['"]([\w.-]+)['"]|\bqueue(?:Name|Url)?\s*[:=]\s*['"]([\w.-]+)['"]|\bnew\s+(?:Queue|Worker|QueueEvents)\(\s*['"]([\w.:-]+)['"]|@Processor\(\s*['"]([\w.:-]+)['"]|\bsidekiq_options\s+queue:\s*:?['"]?(\w+)/g;
-const ENV = /\b(?:process\.env\.|process\.env\[['"]|import\.meta\.env\.|Deno\.env\.get\(\s*['"]|os\.environ(?:\.get)?\(\s*['"]|os\.environ\[['"]|os\.getenv\(\s*['"]|os\.Getenv\(\s*"|os\.LookupEnv\(\s*"|getenv\(\s*['"]|System\.getenv\(\s*"|Environment\.GetEnvironmentVariable\(\s*"|env::var\(\s*"|ENV\[['"]|ENV\.fetch\(\s*['"])([A-Z][A-Z0-9_]{2,})/g;
-const SETTINGS_FIELD = /^\s{4}([A-Z][A-Z0-9_]{2,})\s*:\s*[\w[|]/gm;
 const ENDPOINT_ENV = /URL|URI|HOST|ADDR|ADDRESS|DSN|BROKER|BUCKET|QUEUE|TOPIC|ENDPOINT|DATABASE|REDIS|KAFKA|AMQP|RABBIT|NATS|MONGO|POSTGRES|MYSQL|ELASTIC|S3_|SMTP|_API$|_SERVICE|SERVER$|WEBHOOK|ISSUER|DOMAIN/;
-const HOST = /https?:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|io|net|org|dev|ai|co|app|cloud|so|sh|me|us|eu|xyz|tech))\b/gi;
-/** Links that document code rather than calling a service. */
-const DOC_HOST = /(^|\.)(localhost|example\.(com|org|net)|schema\.org|schemas\.|w3\.org|github\.com|githubusercontent\.com|gitlab\.com|bitbucket\.org|npmjs\.(com|org)|pypi\.org|pkg\.go\.dev|golang\.org|go\.dev|apache\.org|opensource\.org|creativecommons\.org|gnu\.org|mozilla\.org|stackoverflow\.com|stackexchange\.com|wikipedia\.org|youtube\.com|youtu\.be|twitter\.com|x\.com|linkedin\.com|reddit\.com|facebook\.com|instagram\.com|medium\.com|dev\.to|readthedocs\.(io|org)|docs\.[a-z0-9-]+\.[a-z]+|developer\.[a-z0-9-]+\.[a-z]+|developers\.[a-z0-9-]+\.[a-z]+|jsdelivr\.net|unpkg\.com|cdnjs\.cloudflare\.com|fonts\.googleapis\.com|fonts\.gstatic\.com|gstatic\.com|shields\.io|badge|vitejs\.dev|reactjs\.org|react\.dev|nextjs\.org|vercel\.com\/docs|swagger\.io|json-schema\.org|jsonschema|tailwindcss\.com|typescriptlang\.org|nodejs\.org|python\.org|rust-lang\.org|crates\.io|docs\.rs|kubernetes\.io|helm\.sh|docker\.com|playwright\.dev|jestjs\.io|vitest\.dev|eslint\.org|prettier\.io|googlesource\.com|git-scm\.com|semver\.org|spdx\.org|ietf\.org|rfc-editor\.org|iana\.org|unicode\.org|ecma-international\.org|whatwg\.org|caniuse\.com|mdn\.|svelte\.dev|kit\.svelte\.dev|vuejs\.org|angular\.io|djangoproject\.com|fastapi\.tiangolo\.com|rubyonrails\.org|ruby-doc\.org|apple\.com\/documentation|android\.com|zod\.dev|tanstack\.com|lodash\.com|momentjs\.com|gravatar\.com|placehold|picsum\.photos|via\.placeholder\.com|test\.com|foo\.com|bar\.com|acme\.com|your-?domain|mydomain|domain\.com)$/i;
-const COMMENT_LINE = /^\s*(?:\/\/|#|\*|\/\*|<!--|--|;|%|"""|''')/;
-
 function unitOf(file, units) {
   let best = null;
   for (const unit of units) {
@@ -808,6 +775,8 @@ function roleOf(unit, facts, entries) {
   const devServer = scripts.has("dev") && (!facts.libraryFields || facts.frontendFramework);
   const runnable = deployed || strong.length > 0 || unit.routes.length > 0 || scripts.has("start") || scripts.has("serve") || devServer || scripts.has("preview") || facts.projectType === "application" || facts.application || facts.bin;
   if (facts.projectType === "library" && !deployed) return "library";
+  // A CLI can ship a local HTTP UI or command server without becoming a deployed service.
+  if (facts.bin && !deployed) return "cli";
   if (!deployed && /(^|[-_])(sdk|lib|libs|shared|common|core|utils?|types|client|helpers|kit|ui|components|validators?|schemas?|config|e?mails?|email-templates)$/.test(base) && !server) return "library";
   if (deployed && (facts.bin || facts.cli) && !server) return "cli";
   if (deployed || runnable && (server || frontend || workerish)) {
@@ -824,76 +793,6 @@ function roleOf(unit, facts, entries) {
   if (segs.length && APP_DIR.test(segs[0])) return "app";
   if (!runnable && unit.path !== "." && unit.manifests.some((m) => /package\.json|Cargo\.toml|go\.mod|pyproject|setup\.py|csproj|pom\.xml|gradle/.test(m))) return "library";
   return runnable ? "app" : unit.path === "." ? "app" : "library";
-}
-
-const ENTRY = [
-  /^(?:src\/)?(?:main|index|server|app|cli|worker)\.[cm]?[jt]sx?$/,
-  /^bin\/[\w.-]+\.[cm]?[jt]s$/,
-  /^(?:src\/)?(?:app|pages)\/(?:layout|page|_app|index)\.[jt]sx?$/,
-  /^src\/routes\/\+(?:layout|page)\.(?:svelte|ts)$/,
-  /^(?:src\/)?(?:[\w-]+\/)?(?:main|app|server|wsgi|asgi|__main__|manage|run|worker|celery)\.py$/,
-  /^(?:main|server)\.go$/,
-  /^cmd\/[\w.-]+\/main\.go$/,
-  /^src\/(?:main|lib)\.rs$|^src\/bin\/[\w-]+\.rs$/,
-  /^(?:src\/)?Program\.cs$|^Startup\.cs$/,
-  /^src\/main\/(?:java|kotlin)\/.*(?:Application|Main|Server)\.(?:java|kt)$/,
-  /^config\/(?:routes|application)\.rb$|^config\.ru$/,
-  /^lib\/main\.dart$/,
-  /^(?:mix\.exs|lib\/[\w]+\/application\.ex)$/,
-  /^(?:src\/)?main\.(?:c|cc|cpp)$/,
-];
-
-/** Entry points relative to the unit, the files a reader should open first. */
-function entryFiles(unit, files) {
-  const prefix = unit.path === "." ? "" : `${unit.path}/`;
-  return files
-    .map((file) => file.slice(prefix.length))
-    .filter((rel) => ENTRY.some((pattern) => pattern.test(rel)))
-    .sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b))
-    .slice(0, 8);
-}
-
-function commentFree(text) {
-  return text.split("\n").filter((line) => !COMMENT_LINE.test(line)).join("\n");
-}
-
-function extractFromFile(unit, file, text) {
-  const add = (list, value, cap) => { if (value && list.length < cap && !list.includes(value)) list.push(value); };
-  const nest = /@Controller\(/.test(text) ? (text.match(/@Controller\(\s*(?:\{\s*path:\s*)?['"`]([^'"`]*)['"`]/) || [])[1] ?? "" : null;
-  for (const [pattern, format] of ROUTES) {
-    for (const m of text.matchAll(pattern)) add(unit.routes, format(m, nest), 40);
-  }
-  if (/(^|\/)routes\.rb$/.test(file)) {
-    for (const pattern of RAILS_ROUTES) for (const m of text.matchAll(pattern)) add(unit.routes, /^resources?$/.test(m[1]) ? `RESOURCES /${m[2]}` : `${m[1].toUpperCase()} ${m[2]}`, 40);
-  }
-  if (/(^|\/)urls\.py$/.test(file)) for (const m of text.matchAll(DJANGO_ROUTES)) add(unit.routes, `ANY /${m[1].replace(/^\^|\$$/g, "")}`, 40);
-  for (const [pattern, ext] of TABLES) {
-    if (!ext.test(file)) continue;
-    for (const m of text.matchAll(pattern)) add(unit.tables, m[1], 24);
-  }
-  for (const m of text.matchAll(TOPIC)) add(unit.topics, m[1] || m[2] || m[3] || m[4] || m[5] || m[6], 15);
-  for (const m of text.matchAll(ENV)) add(unit.env, m[1], 30);
-  if (/BaseSettings|pydantic_settings/.test(text)) for (const m of text.matchAll(SETTINGS_FIELD)) add(unit.env, m[1], 30);
-  if (/https?:\/\//.test(text)) {
-    for (const m of commentFree(text).matchAll(HOST)) {
-      const host = m[1].toLowerCase();
-      if (!DOC_HOST.test(host) && !host.includes("${")) add(unit.hosts, host, 10);
-    }
-  }
-}
-
-function protoServices(root, files) {
-  const services = [];
-  for (const file of files.filter((f) => f.endsWith(".proto") && !isAux(f)).slice(0, 60)) {
-    const text = read(root, file, 300000);
-    for (const m of text.matchAll(/^\s*service\s+(\w+)\s*\{([\s\S]*?)^\s*\}/gm)) {
-      const rpcs = [...m[2].matchAll(/\brpc\s+(\w+)/g)].map((r) => r[1]);
-      services.push({ file, name: m[1], rpcs: rpcs.slice(0, 10) });
-    }
-  }
-  // Each service once: generated copies of a shared .proto live in every service directory.
-  const seen = new Set();
-  return services.filter((svc) => !seen.has(svc.name) && seen.add(svc.name)).slice(0, 40);
 }
 
 function workspaceGlobs(root, files) {
@@ -937,7 +836,7 @@ function emptyUnit(dir, name) {
 
 export function scanProject(root, options = {}) {
   const started = Date.now();
-  const files = listFiles(root, options.maxFiles || MAX_LIST);
+  const files = options.files || listFiles(root, options.maxFiles || MAX_LIST);
   const fileSet = new Set(files);
   const languages = {};
   // Languages of the system itself: examples, fixtures, and docs do not count unless they are all there is.
@@ -1024,35 +923,31 @@ export function scanProject(root, options = {}) {
     unit.deps = unit.deps.slice(0, 40);
   }
 
-  // 2. Files per unit: counts, Dockerfiles, and the code facts (bounded reads).
-  const owner = new Map();
-  const perUnit = new Map(units.map((unit) => [unit, []]));
+  // 2. Files per unit: counts, Dockerfiles, and syntax-backed code facts.
   for (const file of files) {
     const unit = unitOf(file, units);
     if (!unit) continue;
-    owner.set(file, unit);
     if (DOCKERFILE.test(file) && !isAux(file.slice(unit.path === "." ? 0 : unit.path.length + 1))) unit.dockerfile = true;
     if (!SOURCE_EXT.test(file) && !/\.(sql|prisma|proto)$/i.test(file)) continue;
     unit.files += 1;
-    perUnit.get(unit).push(file);
   }
-  let readTotal = 0;
+  const semantic = buildSemanticIndex(root, { files, units, readSource: options.readSource, maxRead: options.maxRead });
+  const bySymbol = new Map(semantic.symbols.map((symbol) => [symbol.id, symbol]));
   for (const unit of units) {
-    const readable = perUnit.get(unit)
-      .filter((file) => !isTestFile(file) && !(unit.path === "." ? isAux(file) : isAux(file.slice(unit.path.length + 1))))
-      // Shallow files and route, schema, and config files first, so a capped read still sees them.
-      .sort((a, b) => readPriority(a) - readPriority(b) || a.split("/").length - b.split("/").length || a.localeCompare(b));
-    for (const file of readable.slice(0, MAX_READ_PER_UNIT)) {
-      if (readTotal >= (options.maxRead || MAX_READ_TOTAL)) break;
-      readTotal += 1;
-      const text = read(root, file, 120000);
-      if (text) extractFromFile(unit, file, text);
-    }
-    unit.unitFiles = perUnit.get(unit);
+    const evidence = semantic.facts.filter((fact) => fact.unit === unit.path);
+    const values = (kind) => [...new Set(evidence.filter((f) => f.kind === kind).map((f) => f.value))];
+    unit.routes = values("route");
+    unit.tables = [...new Set([...values("table"), ...values("table-access")])];
+    unit.topics = values("topic");
+    unit.env = values("env");
+    unit.hosts = values("host");
+    unit.evidenceFacts = evidence;
+    unit.reachableFiles = [...new Set(semantic.symbols.filter((s) => s.unit === unit.path && s.reachable).map((s) => s.file))];
+    unit.entries = [...new Set(semantic.entries.map((e) => bySymbol.get(e.target)).filter((s) => s?.unit === unit.path && s.kind !== "schema" && !/\.(?:sql|prisma|proto)$/.test(s.file)).map((s) => unit.path === "." ? s.file : s.file.slice(unit.path.length + 1)))];
   }
 
   // 3. Infrastructure. Test, docs, example, and CI copies count only when nothing else is there.
-  const infra = { compose: [], k8s: [], kustomize: [], helm: [], terraform: [], procfiles: [], dockerfiles: files.filter((f) => DOCKERFILE.test(f)), protos: protoServices(root, files) };
+  const infra = { compose: [], k8s: [], kustomize: [], helm: [], terraform: [], procfiles: [], dockerfiles: files.filter((f) => DOCKERFILE.test(f)), protos: semantic.facts.filter((f) => f.kind === "rpc-service").map((f) => ({file:f.source.file,name:f.value,rpcs:f.rpcs || []})) };
   const chartDirs = files.filter((f) => path.basename(f) === "Chart.yaml").map((f) => path.dirname(f));
   const inChart = (file) => chartDirs.some((dir) => file.startsWith(`${dir}/`));
   const all = { compose: composeProjects(root, files), helm: chartDirs.map((dir) => helmChart(root, dir, files)), k8s: [], kustomize: [], terraform: [], procfiles: [] };
@@ -1121,8 +1016,8 @@ export function scanProject(root, options = {}) {
       const found = units.find((u) => u !== unit && (u.path === target || u.path === rel));
       if (found) links.add(found.path);
     }
-    unit.links = [...links];
-    unit.entries = entryFiles(unit, unit.unitFiles);
+    unit.declaredLinks = [...links];
+    unit.links = [...new Set(semantic.edges.filter((e) => bySymbol.get(e.source)?.reachable && bySymbol.get(e.target)?.reachable && bySymbol.get(e.source)?.unit === unit.path).map((e) => bySymbol.get(e.target)?.unit).filter((p) => p && p !== unit.path))];
     if (unit.routes.length && !unit.tags.includes("http api")) unit.tags.push("http api");
     unit.role = roleOf(unit, fact, unit.entries);
     unit.workspace = members(unit.path);
@@ -1137,9 +1032,9 @@ export function scanProject(root, options = {}) {
   }
   for (const unit of units) {
     unit.usedBy = units.filter((other) => other.links.includes(unit.path)).map((other) => other.path);
-    delete unit.unitFiles;
   }
 
+  semantic.facts.push(...deploymentFacts(infra, units, (file) => read(root, file, Number.MAX_SAFE_INTEGER)));
   return {
     root: path.basename(path.resolve(root)),
     files: files.length,
@@ -1148,12 +1043,8 @@ export function scanProject(root, options = {}) {
     monorepo: monorepoTool(files),
     units,
     infra,
+    semantic,
   };
-}
-
-function readPriority(file) {
-  if (/(^|\/)(routes?|routers?|urls|controllers?|handlers?|api|endpoints?|views|resolvers?|schema|models?|entities|migrations?|db|config|settings)(\/|\.|$)/i.test(file)) return 0;
-  return 1;
 }
 
 /** Units in the order a staff engineer would draw them: running parts first, packages they import next, the rest last. */
@@ -1236,10 +1127,11 @@ function unitLines(unit, hidden = new Set()) {
     unit.manifests.length ? unit.manifests.join("+") : "",
     `files:${unit.files}`,
     unit.dockerfile ? "docker" : "",
-    unit.tags.length ? `uses:${unit.tags.join(",")}` : "",
+    unit.tags.length ? `declared dependencies:${unit.tags.join(",")}` : "",
   ].filter(Boolean);
   lines.push(bits.join(" "));
   if (unit.deployedAs.length) lines.push(`  runs as ${unit.deployedAs.join(", ")}`);
+  if (unit.declaredLinks?.length) lines.push(`  declared workspace dependencies ${unit.declaredLinks.filter((link) => !hidden.has(link)).join(", ")}`);
   const links = unit.links.filter((link) => !hidden.has(link));
   if (links.length) lines.push(`  imports units ${links.join(", ")}`);
   const users = (unit.usedBy || []).filter((user) => !hidden.has(user));
@@ -1263,6 +1155,10 @@ export function renderScan(scan, maxChars = 14000) {
   const langs = Object.entries(scan.languages).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([ext, n]) => `${ext}:${n}`).join(" ");
   head.push(`repo ${scan.root}: ${scan.files} files; languages ${langs || "-"}${scan.monorepo?.length ? `; monorepo ${scan.monorepo.join(", ")}` : ""}`);
 
+  if (scan.semantic) {
+    const c = scan.semantic.coverage;
+    head.push(`static coverage: ${c.parsed}/${c.files} candidate source files parsed; ${c.reachable} reachable symbols; ${c.unsupported.length} unsupported, ${c.failed.length} failed, ${c.omitted.length} omitted, ${c.unresolved} unresolved; ${c.inferredEntries ?? 0} source-inferred entry candidates; not a proof of dynamic runtime behavior`);
+  }
   const ranked = rankUnits(scan.units);
   const drawn = ranked.filter((unit) => !["tooling", "test", "docs", "example", "workspace"].includes(unit.role) || ranked.length === 1);
   const other = ranked.filter((unit) => !drawn.includes(unit));

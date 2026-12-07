@@ -11,9 +11,11 @@ import { installProject } from "../src/install.js";
 import { applyDesign, emptyDesign, loadDesign, readableName, saveDesign } from "../src/model.js";
 import { normalizePayload } from "../src/normalize.js";
 import { handleHook } from "../src/pipeline.js";
+import { captureSnapshot } from "../src/replay.js";
+import { investigationRelationships } from "../src/investigation.js";
 import { boundaries, isInfraFile, renderScan, scanProject } from "../src/scan.js";
 import { buildScene } from "../src/scene.js";
-import { reviewTurn, turnChanges } from "../src/turnend.js";
+import { reviewTurn, turnChanges, recordReviewed, fileDiff, reviewContext, persistTurnReview, replayTurnStep } from "../src/turnend.js";
 import { tempProject } from "./helpers.js";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -106,17 +108,17 @@ test("turn-end reviews only what changed since the last review, batched in one s
     via: "scripted",
     async choose(state, questions) {
       calls.push(Object.keys(questions));
-      return { via: "scripted", answers: Object.fromEntries(Object.keys(questions).map((id) => [id, { value: "diverges", confidence: 0.9 }])) };
+      return { via: "scripted", answers: Object.fromEntries(Object.keys(questions).map((id) => [id, { value: state.files.find((file) => file.id === id).path.endsWith(".yaml") ? "new-boundary" : "diverges", confidence: 0.9 }])) };
     },
   };
   const review = await reviewTurn({ root, design, intent: { atoms: [] }, chooser });
   assert.deepEqual(review.changes.files.map((c) => c.path).sort(), ["deploy/k8s/extra.yaml", "web/app/page.test.tsx", "web/app/page.tsx"]);
-  assert.deepEqual(review.reviewed.map((c) => c.path), ["web/app/page.tsx"]);
-  assert.deepEqual(calls, [["f0"]]);
+  assert.deepEqual(review.reviewed.map((c) => c.path), ["deploy/k8s/extra.yaml", "web/app/page.tsx"]);
+  assert.deepEqual(calls, [["f0", "f1"]]);
   assert.deepEqual(review.drift.map((c) => c.path), ["web/app/page.tsx"]);
   assert.deepEqual(review.infra.map((c) => c.path), ["deploy/k8s/extra.yaml"]);
   assert.equal(review.sync, true);
-  assert.equal(review.reviewed[0].diff.includes("SELECT * FROM products"), true);
+  assert.equal(review.reviewed.find((c) => c.path === "web/app/page.tsx").diff.includes("SELECT * FROM products"), true);
 
   // The pipeline records the review; a second turn with no new edits reviews nothing.
   process.env.META_BASE_URL = "http://127.0.0.1:9";
@@ -124,7 +126,119 @@ test("turn-end reviews only what changed since the last review, batched in one s
   assert.equal(first.review.files, 3);
   assert.equal(Boolean(first.error), true);
   const retry = await quiet(() => handleHook({ cwd: root, event: { type: "turn-end" }, chooser, timeoutMs: 1500 }));
-  assert.equal(retry.review.files, 3, "a failed review is retried next turn");
+  assert.equal(retry.review.files, 2, "failed files are retried; the independently reviewed test is covered");
+});
+
+test("turn review covers every changed file and preserves pending committed changes", async () => {
+  const root = gitRepo(shop);
+  try {
+    const design = applyDesign(emptyDesign(), { isDesign: true, nodes: [{ id: "sys", name: "Shop", kind: "system", what: "Shop", why: "Commerce" }], connections: [] }, "component").design;
+    for (let i = 0; i < 23; i++) fs.writeFileSync(path.join(root, `services/api/src/new-${String(i).padStart(2, "0")}.js`), `export const value = ${i};\n`);
+    const inspected = new Set();
+    const chooser = { via: "scripted", async choose(state, questions) {
+      for (const entry of state.files) inspected.add(entry.path);
+      return { via: "scripted", answers: Object.fromEntries(Object.keys(questions).map((id) => [id, { value: "diverges", confidence: 0.95 }])) };
+    } };
+    const review = await reviewTurn({ root, design, intent: { atoms: [] }, chooser });
+    assert.equal(review.reviewed.length, 23);
+    assert.equal(inspected.size, 23);
+    assert.equal(review.drift.length, 23);
+    const done = review.drift.slice(0, 8);
+    recordReviewed(root, review.changes, done);
+    execFileSync("git", ["add", "services"], { cwd: root });
+    execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "agent changes"], { cwd: root });
+    const retry = turnChanges(root);
+    assert.deepEqual(retry.files.map((c) => c.path), review.drift.slice(8).map((c) => c.path));
+    assert.match(fileDiff(root, retry.files[0], retry.previousHead), /export const value/);
+    recordReviewed(root, retry, retry.files);
+    assert.deepEqual(turnChanges(root).files, []);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("first-turn deletions are reviewed with their old source, not silently discarded", () => {
+  const root = gitRepo(shop);
+  try {
+    const file = "services/api/src/server.js";
+    fs.unlinkSync(path.join(root, file));
+    const changes = turnChanges(root);
+    assert.equal(changes.files.length, 1);
+    assert.equal(changes.files[0].status, "deleted");
+    assert.match(fileDiff(root, changes.files[0], changes.previousHead), /^-import express/m);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("large changes review every diff chunk and do not mark a missing answer successful", async () => {
+  const root = gitRepo(shop);
+  try {
+    const design = applyDesign(emptyDesign(), { isDesign: true, nodes: [{ id: "sys", name: "Shop", kind: "system", what: "Shop", why: "Commerce" }], connections: [] }, "component").design;
+    const file = "services/api/src/large.js";
+    fs.writeFileSync(path.join(root, file), Array.from({ length: 1800 }, (_, i) => `export const n${i} = "long harmless line for size";`).join("\n") + "\nexport const tailEvidence = true;\n");
+    const diffs = [];
+    const chooser = { via: "heuristic", async choose(state, questions) {
+      for (const item of state.files) diffs.push(item.diff);
+      return { via: "heuristic", answers: Object.fromEntries(Object.keys(questions).map((id) => [id, { value: "needs_more_evidence", confidence: 0 }])) };
+    } };
+    const review = await reviewTurn({ root, design, intent: { atoms: [] }, chooser });
+    assert.equal(diffs.join(""), fs.readFileSync(path.join(root, file), "utf8"));
+    assert.ok(diffs.length > 1);
+    assert.equal(review.verdicts[file].value, "needs_more_evidence");
+    assert.deepEqual(review.pending.map((c) => c.path), [file]);
+    recordReviewed(root, review.changes, []);
+    assert.equal(turnChanges(root).files.length, 1);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("follow-up review retrieves changed definition, callers, and configuration from the index", () => {
+  const snapshot = { files: new Map([
+    ["lib/runtime.js", "export function deliver() {\n  return invoke(process.env.DELIVERY_MODE);\n}"],
+    ["app.js", "import { deliver } from './lib/runtime.js';\nstart(deliver);"],
+    ["deploy/config.yaml", "env:\n  DELIVERY_MODE: local"],
+  ]) };
+  const semantic = {
+    symbols: [
+      { id: "deliver", name: "deliver", file: "lib/runtime.js", startLine: 1, endLine: 3, reachable: true, unit: "." },
+      { id: "boot", name: "bootstrap", file: "app.js", startLine: 1, endLine: 2, reachable: true, unit: "." },
+    ],
+    edges: [{ kind: "call", source: "boot", target: "deliver", evidence: [{ file: "app.js", startLine: 2, endLine: 2 }] }],
+    facts: [], unresolved: [], coverage: { unsupported: [], failed: [], omitted: [] },
+  };
+  const result = reviewContext(snapshot, semantic, { file: "lib/runtime.js", diff: "@@ -2 +2 @@\n- return invoke('remote');\n+ return invoke(process.env.DELIVERY_MODE);", status: "changed" });
+  assert.deepEqual(result.changedSymbols.map((s) => s.id), ["deliver"]);
+  assert.ok(result.references.some((r) => r.file === "app.js" && r.text.includes("start(deliver)")));
+  assert.ok(result.references.some((r) => r.file === "deploy/config.yaml" && r.text.includes("DELIVERY_MODE: local")));
+  assert.deepEqual(result.omissions, []);
+});
+
+test("a confident dismissal is reconsidered using actual indexed caller and config evidence", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sp-follow-"));
+  try {
+    fs.mkdirSync(path.join(root, "deploy"));
+    const write = (file, contents) => fs.writeFileSync(path.join(root, file), contents);
+    write("package.json", JSON.stringify({ name: "deliver", type: "module", scripts: { start: "node main.js" } }));
+    write("main.js", "import { deliver } from './runtime.js';\nconst run = () => deliver();\nrun();\n");
+    write("runtime.js", "export function deliver() { return runDelivery('remote'); }\nfunction runDelivery(mode) { return mode; }\n");
+    write("deploy/settings.yaml", "environment:\n  DELIVERY_MODE: local\n");
+    const git = (...args) => execFileSync("git", args, { cwd: root, stdio: "ignore" });
+    git("init", "-q"); git("add", "-A"); git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base");
+    write("runtime.js", "export function deliver() { return runDelivery(process.env.DELIVERY_MODE); }\nfunction runDelivery(mode) { return mode; }\n");
+    const calls = [];
+    const chooser = { via: "scripted", async choose(state, questions) {
+      calls.push(state);
+      return { via: "scripted", answers: Object.fromEntries(Object.keys(questions).map((id) => [id, { value: state.stage === "full-diff" ? "not-architectural" : "diverges", confidence: .95 }])) };
+    } };
+    const design = applyDesign(emptyDesign(), { isDesign: true, nodes: [{ id: "sys", name: "Delivery", kind: "system", what: "Remote delivery", why: "Dispatch" }], connections: [] }, "component").design;
+    const review = await reviewTurn({ root, design, intent: { atoms: [] }, chooser });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].stage, "follow-symbols-callers-config");
+    const context = calls[1].files[0].context;
+    assert.ok(context.references.some((r) => r.file === "main.js"));
+    assert.ok(context.references.some((r) => r.file === "deploy/settings.yaml"));
+    assert.equal(review.verdicts["runtime.js"].value, "diverges");
+    const trace = review.investigation.trace;
+    const step = trace.steps.find((s) => s.tool === "turn-context");
+    assert.deepEqual(replayTurnStep(review.investigation.snapshot, step, review.investigation.scan.semantic), step.output);
+    assert.ok(persistTurnReview(root, review, []).id);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test("with review=turn, single edits wait for the end of the turn", async () => {
@@ -149,43 +263,56 @@ function mockMeta(respond) {
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, requests, url: `http://127.0.0.1:${server.address().port}/v1` })));
 }
 
-test("catch-up reads each code unit, then draws the baseline with tiers and zones", async () => {
+test("catch-up reads each code unit, then verifies baseline tiers, zones and flows", async () => {
+  const root = gitRepo(shop);
+  fs.writeFileSync(path.join(root, "smartypants.config.json"), JSON.stringify({ flavor: "meta", depth: "auto", seed: true }));
+  const snapshot = captureSnapshot(root);
+  const records = investigationRelationships(snapshot, scanProject(root, { files: [...snapshot.files.keys()] }).semantic).filter((r) => r.reachable || r.configured);
+  const relation = (kind, object, unit) => records.find((r) => r.kind === kind && r.object === object && (!unit || r.unit === unit));
+  const route = relation("route", "POST /orders", "services/api");
+  const dbImage = relation("configures-image", "postgres:16");
+  const dbNet = records.find((r) => r.kind === "configures-network" && r.subject.endsWith(":db") && r.object === "data");
+  const apiNamespace = records.find((r) => r.kind === "configures-namespace" && r.subject.includes("Deployment/orders-api"));
+  const pg = records.find((r) => r.kind === "calls" && r.object === "pg.query" && r.subject === route.subject);
+  const orders = relation("table-access", "orders", "services/api");
+  const cite = (id, ...refs) => { assert.ok(refs.every(Boolean)); return { id, status: "supported", subject: refs[0].subject, relation: refs[0].kind, object: refs[0].object, evidenceIds: refs.map((r) => r.id), explanation: "Actual indexed source/configuration relationship" }; };
   const meta = await mockMeta((body) => {
-    if (body.response_format.json_schema.name === "smartypants_design") {
-      return {
-        isDesign: true,
-        nodes: [
-          { id: "shop", name: "Shop", blurb: "Online store", tier: "service", zone: "", kind: "system", grain: "system", parentId: "", shape: "service", what: "Sells products online", why: "Revenue", notes: [] },
-          { id: "api", name: "Orders API (Express)", blurb: "Serves products and orders", tier: "api", zone: "k8s ns shop", kind: "component", grain: "component", parentId: "shop", shape: "service", what: "Serves catalog and orders", why: "One door to the data", notes: [] },
-          { id: "db", name: "Orders Database (Postgres)", blurb: "Stores products and orders", tier: "database", zone: "Data subnet", kind: "component", grain: "component", parentId: "shop", shape: "store", what: "Keeps orders", why: "System of record", notes: [] },
-        ],
-        connections: [{ id: "a-d", fromId: "api", toId: "db", kind: "data", label: "write orders" }],
-        removeNodeIds: [], removeConnectionIds: [], intent: ["D db postgres"],
-      };
-    }
-    return { name: "Orders API (Express)", blurb: "Serves products", what: "HTTP API", why: "Clients need it", tier: "api", zone: "k8s ns shop", exposes: ["GET /products"], calls: [{ target: "Postgres", payload: "orders", kind: "data" }], intent: ["N products.cache.ttl 60s"] };
+    const schema = body.response_format.json_schema.name;
+    if (schema === "smartypants_evidence_verifier") return { verdicts: JSON.parse(body.messages[1].content).map((proof) => ({ id: proof.id, status: "supported", reason: "Verified fixture relationship and source span" })) };
+    if (schema === "smartypants_design") return {
+      isDesign: true,
+      nodes: [
+        { id: "shop", name: "Shop", blurb: "Online store", tier: "service", zone: "", kind: "system", grain: "system", parentId: "", shape: "service", what: "Serves products and orders", why: "Contains the API and deployed data services", notes: [] },
+        { id: "api", name: "Orders API (Express)", blurb: "Serves products and orders", tier: "api", zone: "k8s ns shop", kind: "component", grain: "component", parentId: "shop", shape: "service", what: "Serves catalog and orders", why: "Separates HTTP order handling from storage", notes: [] },
+        { id: "db", name: "Orders Database (Postgres)", blurb: "Stores products and orders", tier: "database", zone: "compose net data", kind: "component", grain: "component", parentId: "shop", shape: "store", what: "Runs Postgres 16", why: "Order queries use persistent PostgreSQL", notes: [] },
+      ],
+      connections: [{ id: "a-d", fromId: "api", toId: "db", kind: "data", label: "write orders" }], removeNodeIds: [], removeConnectionIds: [], intent: ["D db postgres"], toolCalls: [],
+      claims: [cite("node:shop", route), cite("node:api", route, apiNamespace), cite("node:db", dbImage, dbNet), cite("flow:a-d", pg, orders, dbImage), cite("intent:0", dbImage)],
+    };
+    const unit = body.messages[1].content.match(/<unit path="([^"]+)"/)?.[1];
+    const record = records.find((r) => r.unit === unit && r.category === "entry") || records.find((r) => r.unit === unit);
+    return { name: unit, blurb: "Unit entry", what: "Runs the declared unit", why: "Its entry is configured", runs: "own process", tier: "service", zone: "", exposes: [], calls: [], intent: [], toolCalls: [], claims: [cite("unit", record)] };
   });
   const previous = process.env.META_BASE_URL;
   process.env.META_BASE_URL = meta.url;
   process.env.META_API_KEY ||= "test";
-  const root = gitRepo(shop);
-  fs.writeFileSync(path.join(root, "smartypants.config.json"), JSON.stringify({ flavor: "meta", depth: "auto", seed: true }));
   try {
     const result = await quiet(() => handleHook({ cwd: root, event: { type: "catchup" }, timeoutMs: 20000 }));
     assert.equal(result.designChanged, true);
-    const units = meta.requests.filter((r) => r.response_format.json_schema.name !== "smartypants_design");
-    assert.equal(units.length, 3);
-    assert.equal(units.some((r) => r.messages[1].content.includes("app.post(\"/orders\"")), true);
+    const units = meta.requests.filter((r) => r.response_format.json_schema.name === "smartypants_catchup_unit");
+    assert.equal(new Set(units.map((r) => r.messages[1].content.match(/<unit path="([^"]+)"/)[1])).size, 3);
+    assert.equal(units.some((r) => r.messages[1].content.includes('app.post("/orders"')), true);
     const synth = meta.requests.find((r) => r.response_format.json_schema.name === "smartypants_design");
     assert.equal(synth.messages[1].content.includes("public entry: Ingress shop"), true);
-    assert.equal(synth.reasoning_effort, "medium");
+    assert.equal(synth.reasoning_effort, "high");
     const design = loadDesign(root);
     assert.equal(design.seeded, true);
-    assert.equal(design.nodes.find((n) => n.id === "db").zone, "Data subnet");
+    assert.equal(design.nodes.find((n) => n.id === "db").zone, "compose net data");
     assert.equal(design.nodes.find((n) => n.id === "api").tier, "api");
+    assert.deepEqual(design.connections.map((flow) => flow.id), ["a-d"]);
     const state = loadCatchup(root);
     assert.equal(state.state, "done");
-    assert.equal(state.calls, 4);
+    assert.ok(state.calls >= 8);
   } finally {
     meta.server.close();
     if (previous === undefined) delete process.env.META_BASE_URL;

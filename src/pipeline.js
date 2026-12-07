@@ -3,7 +3,9 @@ import path from "node:path";
 import { readConfig } from "./config.js";
 import { autoDeepenTarget, deeperFloor, nextLevel } from "./deeper.js";
 import { codeEvidence } from "./evidence.js";
-import { isExistingProject } from "./install.js";
+import { runInvestigation } from "./investigation.js";
+import { captureSnapshot, createTrace, finishTrace, materializeSnapshot, mayReadSource } from "./replay.js";
+import { scanProject, renderScan, projectSize } from "./scan.js";
 import { catchupOwnsSeed, loadCatchup, runCatchup, saveCatchup } from "./catchup.js";
 import { applyDrift } from "./drift.js";
 import { loadEnvFile } from "./env.js";
@@ -17,7 +19,7 @@ import { matchNode } from "./salience.js";
 import { recordTurn } from "./stats.js";
 import { TAXONOMY, floorRank } from "./taxonomy.js";
 import { triageEdit, triageTurn } from "./triage.js";
-import { driftEvidence, recordReviewed, reviewTurn, syncEvidence } from "./turnend.js";
+import { driftEvidence, investigateTurnChange, persistTurnReview, recordReviewed, reviewSourceCurrent, reviewTurn, syncEvidence } from "./turnend.js";
 
 /** Same budget as the background worker: a Claude design turn takes ~15 s. */
 const DEFAULT_TIMEOUT_MS = 90000;
@@ -50,6 +52,11 @@ function withTimeout(promise, ms) {
     timer = setTimeout(() => reject(new Error("smartypants builder timed out")), limit);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+function traceUsage(trace) {
+  const usage = trace.steps.filter((step) => step.tool === "model").map((step) => ({ ...step.usage, calls: step.usage?.calls || 1 }));
+  return Object.fromEntries(["inputTokens", "outputTokens", "reasoningTokens", "cachedTokens", "cost", "calls"].map((key) => [key, usage.reduce((sum, item) => sum + (item[key] || 0), 0)]));
 }
 
 function inert(error = null) {
@@ -116,6 +123,7 @@ export async function handleHook(options = {}) {
     const relative = path.relative(cwd, event.path);
     if (!relative.startsWith("..")) event.path = relative.split(path.sep).join("/");
   }
+  if (event.type === "edit" && event.path && !mayReadSource(cwd, event.path, config.envFile)) return inert();
   if (event.type === "user" && !String(event.text || "").trim()) return inert();
   if (event.type === "edit" && !event.path && !event.contents && !event.diff) return inert();
   if (event.type === "deeper" && !String(event.target || "").trim()) return inert();
@@ -144,6 +152,16 @@ export async function handleHook(options = {}) {
 
   const design = loadDesign(cwd);
   const intent = loadIntent(cwd);
+  let editSnapshot = null;
+  let editEvent = event;
+  if (event.type === "edit") {
+    try {
+      editSnapshot = captureSnapshot(cwd);
+      editEvent = { ...event, contents: editSnapshot.files.get(event.path) || "", diff: "" };
+    } catch (error) {
+      return inert(error instanceof Error ? error.message : String(error));
+    }
+  }
   const seeding = seedPending(design, config) && !catchupOwnsSeed(cwd);
   const kindOf = seeding ? "seed" : event.type === "edit" ? "drift" : event.type === "deeper" ? "deepen" : "design";
 
@@ -152,10 +170,9 @@ export async function handleHook(options = {}) {
     if (seeding) decision = { action: "seed", reason: "baseline", via: "local" };
     else if (event.type === "deeper") {
       const match = matchNode(design.nodes, event.target);
-      decision = match.node
-        ? { action: "deepen", reason: "command", via: "local", target: match.node.id }
-        : await triageTurn({ text: `go deeper on ${event.target}`, design, intent, chooser, auto: config.auto });
-    } else if (event.type === "edit") decision = await triageEdit({ event, design, intent, chooser });
+      decision = { action: "deepen", reason: "command", via: "local", ...(match.node ? { target: match.node.id } : {}) };
+    } else if (event.type === "edit" && design.nodes.length && !editSnapshot?.files.has(event.path)) decision = { action: "drift", reason: "source-missing", via: "local" };
+    else if (event.type === "edit") decision = await triageEdit({ event: editEvent, design, intent, chooser });
     else decision = await triageTurn({ text: event.text, design, intent, chooser, auto: config.auto });
   } catch (error) {
     decision = { action: kindOf === "drift" ? "drift" : "design", reason: "triage-failed", via: "none" };
@@ -174,6 +191,7 @@ export async function handleHook(options = {}) {
       via: decision.via,
       selector: selectorUsage,
       builder: result.request?.usage || null,
+      ...(result.request?.usage?.calls ? { builderCalls: result.request.usage.calls } : {}),
       target: decision.target,
       gained: extra.gained || 0,
       ms: Date.now() - started,
@@ -197,24 +215,52 @@ export async function handleHook(options = {}) {
     decision.reason = `${decision.reason}+no-local-atoms`;
   }
 
-  // Going deeper on a project that has code reads the code, then compares it with the diagram.
+  // Existing code always uses the same grounded path, even when the first
+  // search returns no matches or the quick seed is the first event.
+  const size = kind === "deepen" || seeding ? projectSize(cwd) : null;
+  const existingCode = kind === "drift" || Boolean(size && (design.seeded || size.source > 0 || size.infra > 0));
   let code = null;
-  if (kind === "deepen" && (design.seeded || isExistingProject(cwd))) {
+  let snapshot = null;
+  let trace = null;
+  let scan = null;
+  let sketch = "";
+  let groundedEvent = event;
+  if (existingCode) {
+    let materialized;
     try {
-      code = codeEvidence(cwd, { phrase: event.text || event.target || target?.name || "", target });
-      console.error(`smartypants: deeper reads code: ${code.files.length} matching files${code.files[0] ? `, top ${code.files[0]}` : ""}`);
+      snapshot = editSnapshot || captureSnapshot(cwd);
+      trace = createTrace(snapshot, kind);
+      trace.projectName = path.basename(cwd);
+      materialized = materializeSnapshot(snapshot, trace.projectName);
+      const files = [...snapshot.files.keys()];
+      scan = scanProject(materialized.root, { files });
+      trace.semantic = scan.semantic;
+      if (event.type === "edit") {
+        if (!event.path || !snapshot.files.has(event.path)) {
+          trace.claims.push({ id: "changed-file", status: "unresolved", value: event.path || "", evidence: [], evidenceIds: [], reason: "Changed source is not present in the captured working tree" });
+          const investigation = finishTrace(cwd, trace, snapshot);
+          return finish({ adapterInvoked: false, request: null, error: null, designChanged: false, investigation, complete: false, claims: trace.claims });
+        }
+        groundedEvent = { ...event, contents: snapshot.files.get(event.path), diff: "" };
+        code = { files: [event.path], text: "" };
+      } else code = codeEvidence(materialized.root, { phrase: event.text || event.target || target?.name || "", target, files, semantic: scan.semantic });
+      sketch = seeding ? renderScan(scan) : "";
+      console.error(`smartypants: code investigation starts with ${code.files.length} matching files`);
     } catch (error) {
-      console.error(`smartypants: code search failed (${error instanceof Error ? error.message : String(error)})`);
+      const message = error instanceof Error ? error.message : String(error);
+      if (trace) finishTrace(cwd, trace, snapshot);
+      return finish({ adapterInvoked: false, request: null, error: message, designChanged: false });
+    } finally {
+      materialized?.cleanup();
     }
-  }
-  // From code, the code decides where a part belongs, so module-level parts may land under any component.
-  const writeFloor = code?.text ? "module" : floor;
-  const sketch = seeding ? projectSketch(cwd) : "";
+  } else if (seeding) sketch = projectSketch(cwd);
+  // Grounded module ownership can span any existing component.
+  const writeFloor = existingCode && kind === "deepen" ? "module" : floor;
   const legacy = loadLedger(cwd).entries.map((entry) => entry.gist);
   const subjects = kind === "drift" && decision.owners?.length ? decision.owners : undefined;
   const request = adapter.buildRequest({
     config,
-    event: kind === "deepen" ? { type: "deeper", text: event.text || `go deeper on ${target?.name || event.target}` } : event,
+    event: kind === "deepen" ? { type: "deeper", text: event.text || `go deeper on ${target?.name || event.target}` } : groundedEvent,
     design: canvasModel(design, config.depth),
     floor: writeFloor,
     taxonomy: TAXONOMY,
@@ -226,25 +272,38 @@ export async function handleHook(options = {}) {
     target,
     owners: decision.owners || [],
     code: code?.text || "",
+    existingCode,
   });
 
   let parsed;
+  let investigated;
+  let investigation;
   try {
-    parsed = await runBuilder(adapter, request, request.code ? Math.max(timeoutMs, DEEPER_CODE_TIMEOUT_MS) : timeoutMs);
+    if (existingCode) {
+      investigated = await withBuilderGuard(() => runInvestigation({ adapter, request, snapshot, semantic: scan.semantic, trace, design, intent: renderIntent(intent), mode: request.kind === "drift" ? "drift" : "design", focusFiles: code.files, timeoutMs: Math.max(timeoutMs, DEEPER_CODE_TIMEOUT_MS) }));
+      parsed = investigated.parsed;
+      request.usage = traceUsage(trace);
+      investigation = finishTrace(cwd, trace, snapshot);
+      if (captureSnapshot(cwd).id !== snapshot.id) return finish({ adapterInvoked: true, request, error: "source changed during investigation; rerun against the new worktree", designChanged: false, investigation, stale: true });
+    } else parsed = await runBuilder(adapter, request, timeoutMs);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    if (trace) {
+      request.usage = traceUsage(trace);
+      if (!investigation) investigation = finishTrace(cwd, trace, snapshot);
+    }
     console.error(`smartypants: ${message}`);
-    return finish({ adapterInvoked: true, request, error: message, designChanged: false });
+    return finish({ adapterInvoked: true, request, error: message, designChanged: false, ...(investigation ? { investigation } : {}) });
   }
 
   try {
     const fresh = loadDesign(cwd);
     let applied = request.kind === "drift" ? applyDrift(fresh, parsed) : applyDesign(fresh, parsed, writeFloor);
-    if (request.kind === "seed" && (parsed?.flags || parsed?.diverges === true)) {
+    if (!existingCode && request.kind === "seed" && (parsed?.flags || parsed?.diverges === true)) {
       const drifted = applyDrift(applied.design, parsed);
       if (drifted.changed) applied = { design: drifted.design, changed: true };
     }
-    if (seeding) {
+    if (seeding && (!existingCode || (parsed?.isDesign === true && applied.changed))) {
       const marked = markSeeded(applied.design);
       applied = { design: marked.design, changed: applied.changed || marked.changed };
     }
@@ -264,22 +323,36 @@ export async function handleHook(options = {}) {
       }
     } else {
       lines.push(...(Array.isArray(parsed?.intent) ? parsed.intent : []));
-      if (!lines.length && event.text) lines.push(...heuristicAtoms(event.text, applied.design));
+      if (!existingCode && !lines.length && event.text) lines.push(...heuristicAtoms(event.text, applied.design));
     }
     let gained = 0;
     if (lines.length) {
-      const remembered = rememberAtoms(loadIntent(cwd), lines, { source: request.kind === "drift" ? "code" : "user", budget });
+      const remembered = rememberAtoms(loadIntent(cwd), lines, { source: existingCode || request.kind === "drift" ? "code" : "user", budget });
       if (remembered.changed) saveIntent(cwd, remembered.intent);
       gained = remembered.gained.length;
     }
 
+    if (existingCode && seeding && event.type === "user") {
+      const userAtoms = heuristicAtoms(event.text, applied.design);
+      if (userAtoms.length) {
+        const remembered = rememberAtoms(loadIntent(cwd), userAtoms, { source: "user", budget });
+        if (remembered.changed) saveIntent(cwd, remembered.intent);
+        gained += remembered.gained.length;
+      }
+    }
     const result = { adapterInvoked: true, request, error: null, designChanged: applied.changed };
-    if (request.code) {
+    if (existingCode) {
       result.corrections = (Array.isArray(parsed?.corrections) ? parsed.corrections : []).map(String).filter(Boolean);
-      result.codeFiles = code.files;
-      const report = { at: new Date().toISOString(), target: target?.id || null, ask: event.text || event.target || "", corrections: result.corrections, files: code.files.slice(0, 20) };
-      fs.mkdirSync(path.join(cwd, DESIGN_DIR), { recursive: true });
-      fs.writeFileSync(path.join(cwd, DESIGN_DIR, DEEPER_REPORT), `${JSON.stringify(report, null, 2)}\n`);
+      result.codeFiles = [...new Set([...code.files, ...investigated.claims.flatMap((claim) => claim.evidence.map((span) => span.file))])];
+      result.investigation = investigation;
+      result.coverage = investigated.coverage;
+      result.claims = investigated.claims;
+      result.complete = investigated.completed && investigated.claims.length > 0 && !investigated.claims.some((claim) => claim.status === "unresolved") && !(scan.semantic.coverage?.unsupported?.length || scan.semantic.coverage?.failed?.length || scan.semantic.coverage?.omitted?.length || scan.semantic.coverage?.entryGaps?.length || scan.semantic.coverage?.unresolved);
+      const report = { at: new Date().toISOString(), target: target?.id || null, ask: event.text || event.target || "", corrections: result.corrections, files: result.codeFiles, investigation: investigation.id, complete: result.complete, coverage: result.coverage, claims: result.claims };
+      if (request.kind === "deepen") {
+        fs.mkdirSync(path.join(cwd, DESIGN_DIR), { recursive: true });
+        fs.writeFileSync(path.join(cwd, DESIGN_DIR, DEEPER_REPORT), `${JSON.stringify(report, null, 2)}\n`);
+      }
       for (const line of result.corrections) console.error(`smartypants: corrected from code: ${line}`);
     }
     const remaining = timeoutMs - (Date.now() - started);
@@ -312,13 +385,13 @@ async function runCatchupEvent({ cwd, config, adapter, started, timeoutMs }) {
     const result = await runCatchup({ root: cwd, config, adapter, withGuard: withBuilderGuard, timeoutMs: Math.max(timeoutMs, 120000) });
     const total = (key) => (result.usage || []).reduce((sum, u) => sum + (u[key] || 0), 0);
     const builder = { inputTokens: total("inputTokens"), outputTokens: total("outputTokens"), reasoningTokens: total("reasoningTokens"), cost: result.state.cost || 0 };
-    recordTurn(cwd, { kind: "catchup", action: "catchup", reason: "code", via: "local", selector: [], builder, builderCalls: (result.usage || []).length || 1, ms: Date.now() - started });
-    return { exitCode: 0, inert: false, adapterInvoked: true, request: null, error: null, designChanged: true, catchup: result.state };
+    recordTurn(cwd, { kind: "catchup", action: "catchup", reason: "code", via: "local", selector: [], builder, builderCalls: result.state.calls || 1, ms: Date.now() - started });
+    return { exitCode: 0, inert: false, adapterInvoked: true, request: null, error: null, designChanged: result.changed, catchup: result.state };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     // Units read before the failure were still paid for.
     const spent = loadCatchup(cwd);
-    if (spent?.cost) recordTurn(cwd, { kind: "catchup", action: "catchup", reason: "failed", via: "local", selector: [], builder: { cost: spent.cost }, builderCalls: spent.calls || 1, ms: Date.now() - started });
+    if (spent?.calls) recordTurn(cwd, { kind: "catchup", action: "catchup", reason: "failed", via: "local", selector: [], builder: { cost: spent.cost }, builderCalls: spent.calls || 1, ms: Date.now() - started });
     saveCatchup(cwd, { state: "failed", error: message, message: `Catch-up failed: ${message}` });
     console.error(`smartypants: catch-up failed (${message})`);
     return { exitCode: 0, inert: false, adapterInvoked: true, request: null, error: message, designChanged: false };
@@ -339,8 +412,9 @@ function writerIntent(intent, owners) {
 }
 
 /**
- * End of an agent turn: review what the turn changed in the working tree.
- * One batched verdict call, then at most one drift check and one design sync.
+ * Review every changed file using an immutable tree; a selector proposal only
+ * routes work. The same grounded writer as catch-up/deepen validates changes.
+ * Coverage advances per file only after a final supported outcome.
  */
 async function runTurnEnd({ cwd, config, adapter, chooser, selectorUsage, started, timeoutMs }) {
   const design = loadDesign(cwd);
@@ -349,80 +423,89 @@ async function runTurnEnd({ cwd, config, adapter, chooser, selectorUsage, starte
   try {
     review = await reviewTurn({ root: cwd, design, intent, chooser });
   } catch (error) {
-    console.error(`smartypants: turn review failed (${error instanceof Error ? error.message : String(error)})`);
-    return inert();
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`smartypants: turn review failed (${message})`);
+    return inert(message);
   }
   const changed = review.changes.files.length;
-  console.error(`smartypants flavor=${config.flavor} kind=turn-end files=${changed} reviewed=${review.reviewed.length} drift=${review.drift.length} infra=${review.infra.length} sync=${review.sync}`);
+  console.error(`smartypants flavor=${config.flavor} kind=turn-end files=${changed} reviewed=${review.reviewed.length} drift=${review.drift.length} infra=${review.infra.length} pending=${review.pending.length} sync=${review.sync}`);
   const builderUsage = [];
+  let adapterInvoked = false;
   let designChanged = false;
+  const successful = [...(review.quiet || []), ...(review.accepted || [])];
   const errors = [];
+  const pendingReasons = {};
   const budget = config.intentTokens || INTENT_TOKEN_BUDGET;
+  for (const change of review.pending) pendingReasons[change.path] = review.verdicts[change.path]?.reason || "selector-needs-more-evidence";
 
-  if (review.drift.length && design.nodes.length) {
-    const owners = [...new Set(review.drift.flatMap((change) => change.owners || []))];
-    const request = adapter.buildRequest({
-      config,
-      event: { type: "edit", path: review.drift.map((c) => c.path).join(", "), contents: "", diff: driftEvidence(review) },
-      design: canvasModel(design, config.depth),
-      floor: config.depth,
-      taxonomy: TAXONOMY,
-      cwd,
-      intent: writerIntent(intent, owners),
-      owners,
-    });
+  // Per-file writer requests avoid accepting a batch's unexamined members.
+  const work = [
+    ...review.drift.map((change) => ({ change, mode: "drift" })),
+    ...review.grown.map((change) => ({ change, mode: "design" })),
+  ];
+  for (const { change, mode } of work) {
+    const fresh = loadDesign(cwd);
+    const memory = renderIntent(loadIntent(cwd));
+    const floor = config.auto ? fresh.level || "component" : config.depth;
+    const owners = change.owners || [];
     try {
-      const parsed = await runBuilder(adapter, request, timeoutMs);
-      if (request.usage) builderUsage.push(request.usage);
-      const applied = applyDrift(loadDesign(cwd), parsed);
+      const evidence = mode === "drift" ? driftEvidence({ drift: [change] }) : syncEvidence(cwd, { ...review, grown: [change] }).text;
+      const request = adapter.buildRequest({
+        config,
+        event: mode === "drift" ? { type: "edit", path: change.path, contents: "", diff: evidence } : { type: "user", text: evidence },
+        design: canvasModel(fresh, config.depth),
+        floor,
+        taxonomy: TAXONOMY,
+        cwd,
+        intent: memory,
+        owners,
+      });
+      const remaining = timeoutMs - (Date.now() - started);
+      if (remaining < 1) throw new Error("turn-end review deadline reached");
+      adapterInvoked = true;
+      const checked = await withBuilderGuard(() => investigateTurnChange({ review, adapter, request, change, design: fresh, intent: memory, mode, timeoutMs: remaining }));
+      builderUsage.push(...checked.usage);
+      if (!reviewSourceCurrent(cwd, review)) throw new Error("worktree changed during review; review will be retried");
+      const parsed = checked.parsed;
+      const unresolved = !checked.completed || checked.claims.some((claim) => claim.status === "unresolved");
+      // A high-confidence positive is still not a verified contradiction or
+      // boundary; if the writer produces no grounded claim, keep it pending.
+      const supported = checked.claims.some((claim) => mode === "drift" ? claim.status === "contradicted" && claim.id.startsWith("flag:") : claim.status !== "unresolved");
+      if (!checked.completed || !supported) {
+        pendingReasons[change.path] = "writer-needs-more-evidence";
+        continue;
+      }
+      const applied = mode === "drift" ? applyDrift(fresh, parsed) : applyDesign(fresh, parsed, floor);
       if (applied.changed) {
         saveDesign(cwd, applied.design);
         designChanged = true;
       }
-      const lines = [];
-      for (const flag of parsed?.flags?.length ? parsed.flags : parsed?.diverges ? [parsed] : []) {
-        if (flag.intent && flag.difference) lines.push(`! ${flag.nodeId || "unmapped"} intent:${flag.intent} code:${flag.difference}`);
-      }
+      const lines = mode === "drift"
+        ? (parsed.flags || []).filter((flag) => flag.intent && flag.difference).map((flag) => `! ${flag.nodeId || "unmapped"} intent:${flag.intent} code:${flag.difference}`)
+        : Array.isArray(parsed.intent) ? parsed.intent : [];
       if (lines.length) saveIntent(cwd, rememberAtoms(loadIntent(cwd), lines, { source: "code", budget }).intent);
+      if (unresolved) pendingReasons[change.path] = "some-writer-claims-unresolved";
+      else successful.push(change);
     } catch (error) {
-      errors.push(error instanceof Error ? error.message : String(error));
+      const message = error instanceof Error ? error.message : String(error);
+      errors.push(message);
+      pendingReasons[change.path] = message;
     }
   }
 
-  if (review.sync) {
-    const evidence = syncEvidence(cwd, review);
-    const floor = config.auto ? loadDesign(cwd).level || "component" : config.depth;
-    const request = adapter.buildRequest({
-      config,
-      event: { type: "user", text: evidence.text },
-      design: canvasModel(loadDesign(cwd), config.depth),
-      floor,
-      taxonomy: TAXONOMY,
-      cwd,
-      intent: renderIntent(loadIntent(cwd)),
-    });
-    try {
-      const parsed = await runBuilder(adapter, request, timeoutMs);
-      if (request.usage) builderUsage.push(request.usage);
-      const applied = applyDesign(loadDesign(cwd), parsed, floor);
-      if (applied.changed) {
-        saveDesign(cwd, applied.design);
-        designChanged = true;
-      }
-      if (Array.isArray(parsed?.intent) && parsed.intent.length) {
-        saveIntent(cwd, rememberAtoms(loadIntent(cwd), parsed.intent, { source: "code", budget }).intent);
-      }
-    } catch (error) {
-      errors.push(error instanceof Error ? error.message : String(error));
-    }
+  // Negative verdicts depended on the same snapshot. A changed source tree
+  // invalidates them rather than advancing the ledger under stale evidence.
+  if (changed && !reviewSourceCurrent(cwd, review)) {
+    for (const change of successful.splice(0)) pendingReasons[change.path] = "worktree-changed-during-review";
   }
-
-  if (!errors.length) recordReviewed(cwd, review.changes);
+  const investigation = persistTurnReview(cwd, review, successful);
+  recordReviewed(cwd, review.changes, successful);
+  const pending = review.changes.files.filter((c) => !successful.includes(c)).map((c) => ({ path: c.path, reason: pendingReasons[c.path] || "not-reviewed" }));
   const cost = builderUsage.reduce((sum, u) => sum + (u.cost || 0), 0);
   recordTurn(cwd, {
     kind: "turn-end",
-    action: review.drift.length || review.sync ? "review" : "skip",
-    reason: changed ? `${review.reviewed.length} reviewed, ${review.drift.length} drift, ${review.infra.length} infra` : "no changes",
+    action: review.drift.length || review.sync ? "review" : pending.length ? "needs_more_evidence" : "skip",
+    reason: changed ? `${successful.length}/${changed} reviewed, ${pending.length} pending, ${review.drift.length} drift candidates, ${review.infra.length} infra` : "no changes",
     via: selectorUsage.length ? "selector" : "local",
     selector: selectorUsage,
     builder: builderUsage.length ? { cost, inputTokens: builderUsage.reduce((s, u) => s + (u.inputTokens || 0), 0), outputTokens: builderUsage.reduce((s, u) => s + (u.outputTokens || 0), 0) } : null,
@@ -430,12 +513,11 @@ async function runTurnEnd({ cwd, config, adapter, chooser, selectorUsage, starte
   });
   if (errors.length) console.error(`smartypants: ${errors.join("; ")}`);
   return {
-    exitCode: 0,
-    inert: false,
-    adapterInvoked: builderUsage.length > 0,
-    request: null,
-    error: errors[0] || null,
-    designChanged,
-    review: { files: changed, reviewed: review.reviewed.map((c) => c.path), drift: review.drift.map((c) => c.path), infra: review.infra.map((c) => c.path), verdicts: review.verdicts, sync: review.sync },
+    exitCode: 0, inert: false, adapterInvoked, request: null, error: errors[0] || null, designChanged,
+    review: {
+      files: changed, reviewed: review.reviewed.map((c) => c.path), successful: successful.map((c) => c.path), pending,
+      drift: review.drift.map((c) => c.path), infra: review.infra.map((c) => c.path), verdicts: review.verdicts, sync: review.sync,
+      investigation: investigation?.id || null,
+    },
   };
 }

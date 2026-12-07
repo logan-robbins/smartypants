@@ -13,6 +13,11 @@ import { recordTurn, loadStats } from "../src/stats.js";
 import { codeEvidence, searchTerms } from "../src/evidence.js";
 import { clipNote, loadDesign, markSeeded, NOTE_CHARS, saveDesign } from "../src/model.js";
 import { handleHook } from "../src/pipeline.js";
+import { captureSnapshot } from "../src/replay.js";
+import { investigationRelationships } from "../src/investigation.js";
+import { scanProject } from "../src/scan.js";
+import { replayInvestigation } from "../src/replay-command.js";
+import { loadIntent } from "../src/intent.js";
 import { tempProject } from "./helpers.js";
 
 /**
@@ -35,7 +40,7 @@ process.stdin.on("end", () => setTimeout(() => {
   const schema = JSON.parse(at("--json-schema"));
   fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args, input, system: fs.readFileSync(at("--system-prompt-file"), "utf8"), claudecode: process.env.CLAUDECODE ?? null, key: process.env.ANTHROPIC_API_KEY ?? null }) + "\\n");
   ${fail ? `process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: true, result: ${JSON.stringify(fail)} })); process.exit(1);` : ""}
-  ${respond ? `process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "", structured_output: ${JSON.stringify(respond)}, total_cost_usd: 0.01, usage: {}, modelUsage: { "claude-test": {} } })); return;` : ""}
+  ${respond ? `const response = schema.properties.verdicts ? { verdicts: JSON.parse(input).map((proof) => ({ id: proof.id, status: proof.negative ? "contradicted" : "supported", reason: "Fixture verifier uses the cited actual relationship" })) } : ${JSON.stringify(respond)}; process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "", structured_output: response, total_cost_usd: 0.01, usage: {}, modelUsage: { "claude-test": {} } })); return;` : ""}
   const answer = (s) => s.enum ? s.enum[0] : s.type === "number" ? 0.9 : s.type === "boolean" ? false : s.type === "array" ? [] : s.type === "object" ? Object.fromEntries(Object.entries(s.properties || {}).map(([k, v]) => [k, answer(v)])) : "x";
   process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "", structured_output: answer(schema), total_cost_usd: 0.001, usage: { input_tokens: 10, cache_read_input_tokens: 5, output_tokens: 3 }, modelUsage: { "claude-test": {} } }));
 }, ${delayMs}));
@@ -231,24 +236,26 @@ function codeProject() {
   return root;
 }
 
-test("code evidence ranks the files that carry the request's terms and outlines them", () => {
+test("code evidence retrieves complete indexed symbol spans, not docstring outlines", () => {
   const root = codeProject();
   const terms = searchTerms("go deeper on how the MCP credentials are managed", "API Service");
   assert.deepEqual(terms.primary, ["mcp", "credential"]);
   const ev = codeEvidence(root, { phrase: "how the MCP credentials are managed", target: { name: "API Service" } });
   assert.equal(ev.files[0], "api/vault/credentials.py");
-  assert.match(ev.text, /--- api\/vault\/credentials\.py\n1: """Credential store/);
+  assert.match(ev.text, /--- api\/vault\/credentials\.py:4-6 .*indexed-only/);
+  assert.doesNotMatch(ev.text, /1: """Credential store/);
+  assert.match(ev.text, /6:         return os\.environ/);
   assert.match(ev.text, /4: class CredentialStore:/);
   assert.equal(ev.files.includes("web/app.js"), false);
   assert.equal(codeEvidence(root, { phrase: "kafka partitions" }).text, "");
 });
 
-test("only read-only tools ever reach the claude CLI", () => {
+test("native tools are never enabled in Claude, including read-only ones", () => {
   const args = claudeArgs({ schema: {}, systemFile: "s", tools: ["Read", "Grep", "Glob", "Write", "Bash", "Edit"] });
   const value = (flag) => args[args.indexOf(flag) + 1];
-  assert.equal(value("--tools"), "Read,Grep,Glob");
-  assert.equal(value("--allowedTools"), "Read,Grep,Glob");
-  assert.equal(value("--max-turns"), "40");
+  assert.equal(value("--tools"), "");
+  assert.equal(args.includes("--allowedTools"), false);
+  assert.equal(value("--max-turns"), "2");
   assert.equal(value("--permission-mode"), "dontAsk");
   assert.equal(claudeArgs({ schema: {}, systemFile: "s" })[claudeArgs({ schema: {}, systemFile: "s" }).indexOf("--tools") + 1], "");
 });
@@ -266,17 +273,25 @@ test("a deeper request with code evidence asks for code-grounded parts and corre
   assert.match(without.instructions, /standard design an experienced engineer/);
 });
 
-test("going deeper on existing code reads it, corrects the diagram, and reports the corrections", async () => {
+test("going deeper reads reachable dirty and untracked code, verifies corrections, and reports the evidence", async () => {
   const root = codeProject();
+  const file = "api/vault/key_reader.py";
+  fs.writeFileSync(path.join(root, file), 'import os\ndef resolve_key():\n    return os.environ["SALT_KEY"]\nif __name__ == "__main__":\n    resolve_key()\n');
+  const snapshot = captureSnapshot(root);
+  const semantic = scanProject(root, { files: [...snapshot.files.keys()] }).semantic;
+  const record = investigationRelationships(snapshot, semantic).find((r) => r.kind === "env" && r.object === "SALT_KEY" && r.evidence.some((s) => s.file === file));
+  assert.ok(record);
   saveDesign(root, markSeeded({ version: 1, floor: "component", level: "component", nodes: [
     { id: "sys", name: "Demo", kind: "system", parentId: null, what: "Demo app", why: "Example", flags: [] },
-    { id: "api", name: "API Service", kind: "component", parentId: "sys", what: "Serves HTTP", why: "One door", flags: [] },
+    { id: "api", name: "API Service", kind: "component", parentId: "sys", what: "Credential key is hardcoded", why: "Use a key", flags: [] },
   ], connections: [], unmappedFlags: [] }).design);
+  const claim = (id, status = "supported") => ({ id, status, subject: record.subject, relation: record.kind, object: record.object, evidenceIds: [record.id], explanation: "The reachable function reads SALT_KEY from the environment" });
   const respond = {
     isDesign: true,
-    nodes: [{ id: "store", name: "Credential Store", blurb: "Encrypted creds", tier: "service", zone: "", kind: "module", grain: "module", parentId: "api", shape: "store", what: "Encrypts MCP credentials", why: "Secrets never sit in plain text", notes: ["Key comes from SALT_KEY (api/vault/credentials.py)"] }],
-    connections: [], removeNodeIds: [], removeConnectionIds: [], intent: [],
-    corrections: ["Credentials live in the API process, not an external vault (api/vault/credentials.py)"],
+    nodes: [{ id: "store", name: "Credential Key Reader", blurb: "Reads configured key", tier: "service", zone: "", kind: "module", grain: "module", parentId: "api", shape: "service", what: "Reads credential key from SALT_KEY", why: "The key is set in the environment instead of hardcoded", notes: [`Key comes from SALT_KEY (${file}:3)`] }],
+    connections: [], removeNodeIds: [], removeConnectionIds: [], intent: [], toolCalls: [],
+    corrections: [`The credential key comes from the environment, not a hardcoded value (${file}:3)`],
+    claims: [claim("node:store"), claim("note:store:0"), claim("correction:0", "contradicted")],
   };
   const fake = fakeClaude({ respond });
   const previous = process.env.SMARTYPANTS_CLAUDE_BIN;
@@ -284,18 +299,97 @@ test("going deeper on existing code reads it, corrects the diagram, and reports 
   const original = console.error;
   console.error = () => {};
   try {
-    const result = await handleHook({ cwd: root, event: { type: "deeper", target: "how the MCP credentials are managed" }, timeoutMs: 20000 });
+    const result = await handleHook({ cwd: root, event: { type: "deeper", target: "how the credential key is managed" }, timeoutMs: 20000 });
     assert.equal(result.error, null);
     assert.deepEqual(result.corrections, respond.corrections);
-    assert.equal(result.codeFiles[0], "api/vault/credentials.py");
-    const [call] = fake.calls();
-    assert.equal(call.args[call.args.indexOf("--tools") + 1], "Read,Grep,Glob");
-    assert.match(call.input, /<code_evidence>/);
+    assert.ok(result.codeFiles.includes(file));
+    const calls = fake.calls();
+    assert.ok(calls.every((call) => call.args[call.args.indexOf("--tools") + 1] === ""));
+    assert.match(calls[0].input, /<shared_tool_results>/);
+    assert.match(calls[0].input, /<code_evidence>/);
     const report = JSON.parse(fs.readFileSync(path.join(root, ".smartypants", "deeper.json"), "utf8"));
     assert.deepEqual(report.corrections, respond.corrections);
-    assert.equal(loadDesign(root).nodes.find((n) => n.id === "store").notes[0], "Key comes from SALT_KEY (api/vault/credentials.py)");
+    assert.equal(loadDesign(root).nodes.find((n) => n.id === "store").notes[0], respond.nodes[0].notes[0]);
+    assert.equal((await replayInvestigation(root, report.investigation)).verified, true);
   } finally {
     console.error = original;
+    if (previous === undefined) delete process.env.SMARTYPANTS_CLAUDE_BIN;
+    else process.env.SMARTYPANTS_CLAUDE_BIN = previous;
+  }
+});
+
+test("deepening a tiny existing project with no search hit abstains instead of inventing greenfield architecture", async () => {
+  const root = tempProject({ flavor: "claude", depth: "module", seed: false });
+  fs.writeFileSync(path.join(root, "index.js"), "console.log('ready');\n");
+  const respond = { isDesign: true, nodes: [{ id: "invented", name: "Quantum Storage", kind: "system", grain: "system", parentId: "", what: "Invented", why: "Unsupported", notes: [] }], connections: [], removeNodeIds: [], removeConnectionIds: [], intent: [], corrections: [], toolCalls: [], claims: [] };
+  const fake = fakeClaude({ respond });
+  const previous = process.env.SMARTYPANTS_CLAUDE_BIN;
+  process.env.SMARTYPANTS_CLAUDE_BIN = fake.bin;
+  try {
+    const result = await handleHook({ cwd: root, event: { type: "deeper", target: "quantum neon" }, timeoutMs: 20000 });
+    assert.equal(result.error, null);
+    assert.equal(result.request.code, true);
+    assert.equal(result.designChanged, false);
+    assert.equal(result.complete, false);
+    assert.equal(loadDesign(root).nodes.length, 0);
+    assert.match(fake.calls()[0].system, /Empty or incomplete retrieval is unresolved/);
+    assert.match(fake.calls()[0].input, /No initial lexical matches/);
+  } finally {
+    if (previous === undefined) delete process.env.SMARTYPANTS_CLAUDE_BIN;
+    else process.env.SMARTYPANTS_CLAUDE_BIN = previous;
+  }
+});
+
+test("first-turn existing seed validates implementation claims and preserves authored intent separately", async () => {
+  const root = tempProject({ flavor: "claude", seed: true, depth: "component" });
+  fs.writeFileSync(path.join(root, "app.py"), 'import os\ndef main():\n    return os.environ["SETTING"]\nif __name__ == "__main__":\n    main()\n');
+  const snapshot = captureSnapshot(root);
+  const record = investigationRelationships(snapshot, scanProject(root, { files: [...snapshot.files.keys()] }).semantic).find((r) => r.kind === "env" && r.object === "SETTING");
+  assert.ok(record);
+  const cite = (id) => ({ id, status: "supported", subject: record.subject, relation: record.kind, object: record.object, evidenceIds: [record.id], explanation: "Source reads SETTING from the environment" });
+  const respond = { isDesign: true, nodes: [{ id: "sys", name: "Setting App", kind: "system", grain: "system", parentId: "", what: "Reads SETTING from the environment", why: "Allows external configuration", shape: "service", tier: "service", blurb: "Reads configured setting", zone: "", notes: [] }], connections: [], removeNodeIds: [], removeConnectionIds: [], intent: ["D sys.setting env:SETTING"], toolCalls: [], claims: [cite("node:sys"), cite("intent:0")] };
+  const fake = fakeClaude({ respond });
+  const previous = process.env.SMARTYPANTS_CLAUDE_BIN;
+  process.env.SMARTYPANTS_CLAUDE_BIN = fake.bin;
+  try {
+    const result = await handleHook({ cwd: root, event: { type: "user", text: "The system's p99 latency must be under 50 ms." }, timeoutMs: 20000 });
+    assert.equal(result.error, null);
+    assert.equal(result.request.seed, true);
+    assert.equal(result.request.code, true);
+    assert.equal(loadDesign(root).seeded, true);
+    const atoms = loadIntent(root).atoms;
+    assert.ok(atoms.some((a) => a.src === "code" && a.s === "sys.setting"));
+    assert.ok(atoms.some((a) => a.src === "user" && a.k === "N"));
+  } finally {
+    if (previous === undefined) delete process.env.SMARTYPANTS_CLAUDE_BIN;
+    else process.env.SMARTYPANTS_CLAUDE_BIN = previous;
+  }
+});
+
+test("legacy edit drift reads the actual file, not suggested hook contents, and verifies contradictions", async () => {
+  const root = tempProject({ flavor: "claude", seed: false, review: "edit", depth: "component" });
+  const file = "runtime.py";
+  fs.writeFileSync(path.join(root, file), 'import os\ndef main():\n    return os.environ["SETTING"]\nif __name__ == "__main__":\n    main()\n');
+  const snapshot = captureSnapshot(root);
+  const record = investigationRelationships(snapshot, scanProject(root, { files: [...snapshot.files.keys()] }).semantic).find((r) => r.kind === "env" && r.object === "SETTING");
+  const design = { version: 1, floor: "component", nodes: [{ id: "sys", name: "Setting App", kind: "system", parentId: null, what: "Uses only a fixed inline setting", why: "No environment lookup", flags: [] }], connections: [], unmappedFlags: [] };
+  saveDesign(root, design);
+  const flag = { nodeId: "sys", intent: "Uses only a fixed inline setting", difference: "Reads SETTING from the environment" };
+  const respond = { diverges: true, ...flag, flags: [flag], toolCalls: [], claims: [{ id: "flag:0", status: "contradicted", subject: record.subject, relation: record.kind, object: record.object, evidenceIds: [record.id], explanation: "Environment lookup contradicts fixed inline setting" }] };
+  const fake = fakeClaude({ respond });
+  const previous = process.env.SMARTYPANTS_CLAUDE_BIN;
+  process.env.SMARTYPANTS_CLAUDE_BIN = fake.bin;
+  const chooser = { async choose(state) { assert.match(JSON.stringify(state), /os.environ/); return { via: "scripted", answers: { verdict: { value: "diverges", confidence: .99 } } }; } };
+  try {
+    const result = await handleHook({ cwd: root, event: { type: "edit", path: file, contents: "proposed inline constant", diff: "proposed replacement" }, chooser, timeoutMs: 20000 });
+    assert.equal(result.error, null);
+    assert.equal(result.request.kind, "drift");
+    assert.match(result.request.delivered.contents, /os.environ/);
+    assert.equal(result.request.delivered.diff, null);
+    assert.equal(result.designChanged, true);
+    assert.equal(loadDesign(root).nodes[0].flags[0].difference, flag.difference);
+    assert.ok(result.investigation.id);
+  } finally {
     if (previous === undefined) delete process.env.SMARTYPANTS_CLAUDE_BIN;
     else process.env.SMARTYPANTS_CLAUDE_BIN = previous;
   }

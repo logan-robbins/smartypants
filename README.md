@@ -15,11 +15,9 @@ flags the moment a diff leaves the design you described.
 - **Live, not a snapshot.** Prompts, edits, and the end of every agent turn update the diagram in
   the background. Your agent never waits.
 - **Drift against what you said.** Decisions and constraints from the conversation are kept as
-  IntentCode (~200 tokens per design). At turn end, one batched check reads what changed in git;
+  IntentCode (~200 tokens per design). At turn end, the reviewer inspects Git changes and requests additional source evidence when needed;
   code that breaks a decision, a constraint, or a boundary turns red.
-- **Catches up on existing repos.** From code plus compose, Kubernetes, Helm, and Terraform: real
-  service names, flows, and network boundaries, in about a minute (LiteLLM, 13k files: 72 s and
-  about $1 with Claude Code's default model, $0.21–0.52 with Sonnet 5.5).
+- **Catches up on existing repos.** Catch-up maps source entry points, code relationships and deployment configuration, then verifies proposed changes against cited source spans.
 - **Reads like a staff engineer drew it.** Users on top, storage at the bottom, the journey left
   to right, boundaries as frames. Each box has a plain name and one line; click it for the **why**.
 
@@ -65,11 +63,11 @@ Or as a plugin: `/plugin marketplace add logan-robbins/smartypants` then
 Then just work. Say *"design YouTube top-K"* and the diagram appears; say *"go deeper on the
 aggregator"* (or double-click it) to expand a box; let the agent code and watch for red.
 
-**On a project with code, going deeper reads the code.** Ask *"go deeper on how the MCP
-credentials are managed"* and Smartypants finds the matching files, lets Claude read them
-(read-only: Read, Grep, Glob), draws the real modules with each note citing its file, and
-corrects the diagram wherever it disagreed with the code. The corrections print and are saved to
-`.smartypants/deeper.json`. On LiteLLM this took 75–94 s and $0.43–0.53.
+**On a project with code, going deeper investigates the current worktree.** Ask *“go deeper on how credentials rotate”*. Smartypants captures source including local edits and untracked files. It resolves executable entry points and inspects complete symbol spans, callers, registrations and configuration. An empty first search keeps the investigation open. Readers can compose bounded analysis programs using selection, projection, grouping and joins. Each program runs in a separate process on query results from the captured source.
+
+The builder proposes claims and cites indexed relationships. A separate verifier checks the proposed wording against the relationship and its source spans. Unresolved claims and semantic coverage gaps appear in the investigation report. Static analysis can leave dynamic imports, dispatch targets and unsupported languages unresolved.
+
+Read `.smartypants/deeper.json` for the investigation ID, candidate/cited files, claim outcomes and coverage. Catch-up and turn-end review also record their investigation ID. Run `npx smartypants replay <id>` from the project root to re-run the deterministic steps and check the accepted claims against the recorded model decisions. Replay lists changed source paths if the worktree snapshot has changed. Traces in `.smartypants/investigations/` include source excerpts, prompts, model responses and tool inputs and are ignored by Git.
 
 ## How it compares
 
@@ -137,10 +135,9 @@ Nothing, in a project without `smartypants.config.json`. With the default `claud
 design turns, part names, changed-file diffs at turn end, and (for catch-up) key source files go
 to Claude through your own Claude Code, under the same account, provider, and data terms it
 already uses. Smartypants never reads or stores a Claude credential. With `"decider": "jev"`,
-per-turn triage questions (turn text, part names) go to Typesafe (Jev). With the `meta` builder
+triage and review packets (including changed code and relevant caller/configuration excerpts) go to Typesafe (Jev). With the `meta` builder
 they go to **api.meta.ai**, whose default `muse-spark-1.3-contributor` tier **may be used for
-training** (`"model": "muse-spark-1.3"` opts out). Keys are never written to the diagram, memory,
-or logs; the plugin stores the ones you enter in your OS credential store.
+training** (`"model": "muse-spark-1.3"` opts out). The plugin stores keys entered in its settings in your OS credential store. Snapshots exclude the configured dotenv file and common credential filenames. Source excerpts in local investigation traces can contain any values embedded in ordinary project code.
 
 ## Commands
 
@@ -148,6 +145,7 @@ or logs; the plugin stores the ones you enter in your OS credential store.
 smartypants catchup     build the diagram from existing code, in the background
 smartypants review      review what the working tree changed, now
 smartypants deeper X    system → components → modules → deep-dive notes, read from the code
+smartypants replay ID   replay an investigation against the current source
 smartypants intent      print the IntentCode memory
 smartypants drift       list where code left the intent
 smartypants mermaid     export Mermaid
@@ -193,13 +191,7 @@ Plugin commands mirror these: `/smartypants`, `/smartypants:deeper`, `:catchup`,
 
 ## How it works
 
-Two jobs, the way WindTunnel pairs a selector (Jev) with a writer (Mercury): **one model decides,
-Claude writes.** A free local pass drops noise. The selector, Claude Sonnet 5.5 at high effort
-by default or Typesafe Jev as the alternative, then answers small closed menus: is this worth
-remembering, does it change the design, at what level, which part, does this diff conform. The
-writer runs only when the selector says there is work, and writes it: the diagram delta, the
-drift note, the IntentCode. An unsure pick leans toward doing the work, and the writer decides
-what actually lands, so a borderline file costs one write rather than a missed drift.
+A selector routes user turns, remembers design intent and identifies edits that deserve investigation. At turn end it can request more evidence about a changed symbol and its callers or configuration. Pending files remain eligible on the next review. Code-backed writers and the verifier use the same source snapshot; accepted relationships and unresolved questions are recorded separately. The historical measurements above predate this investigation loop.
 Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/INTENTCODE.md](docs/INTENTCODE.md) ·
 [docs/PROMPTING.md](docs/PROMPTING.md) · go-to-market: [docs/GTM.md](docs/GTM.md).
 
@@ -210,6 +202,9 @@ npm test                      # no network, no sign-in (a fake claude CLI stands
 npm run eval                  # live interview transcripts on the Meta API (cents)
 npm run eval:triage           # held-out triage benchmark
 npm run eval:turnend          # turn-end review on labeled agent changes
+uv run node eval/architecture.mjs             # labeled route precision and recall
+uv run node eval/turnend-holdout.mjs --codex --reps 2  # synthetic decision comparison, uses Codex sign-in
+uv run node eval/fact-agreement.mjs <repo> <id1> <id2> # verified facts shared by fresh runs
 node scripts/build-site.mjs   # website demo into site/demo
 ```
 

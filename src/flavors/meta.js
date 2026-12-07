@@ -1,4 +1,4 @@
-import { META_MODEL, metaJson } from "../meta.js";
+import { META_EFFORTS, META_MODEL, metaJson } from "../meta.js";
 import { buildFlavorRequest } from "../prompts.js";
 import { parseModelPayload } from "../parse.js";
 
@@ -24,15 +24,18 @@ export function buildRequest(input) {
 }
 
 export async function invoke(request) {
+  const requested = request.reasoningEffort || EFFORT_BY_KIND[request.kind] || "low";
+  const effort = META_EFFORTS.includes(requested) ? requested : "minimal";
+  request.reasoningEffort = effort;
   const result = await metaJson({
     system: request.instructions,
     user: request.prompt,
     schema: request.schema,
-    name: request.kind === "drift" ? "smartypants_drift" : request.kind?.startsWith("catchup") ? "smartypants_catchup_unit" : "smartypants_design",
+    name: request.kind === "evidence-verifier" ? "smartypants_evidence_verifier" : request.kind === "drift" ? "smartypants_drift" : request.kind?.startsWith("catchup") ? "smartypants_catchup_unit" : "smartypants_design",
     model: request.model || META_MODEL,
-    effort: request.reasoningEffort || EFFORT_BY_KIND[request.kind] || "low",
+    effort,
     maxTokens: 12000,
   });
-  request.usage = { ...result.usage, cost: result.cost, elapsedMs: result.elapsedMs, model: result.model };
+  request.usage = { ...result.usage, cost: result.cost, elapsedMs: result.elapsedMs, model: result.model, effort };
   return parseModelPayload(result.json);
 }

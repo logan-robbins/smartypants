@@ -85,6 +85,22 @@ const COMMANDS = {
     else console.log(JSON.stringify(result.review || {}, null, 2));
     process.exit(0);
   },
+  async replay() {
+    if (args.length !== 1) {
+      console.error("usage: smartypants replay <investigation-id>");
+      process.exitCode = 1;
+      return;
+    }
+    try {
+      const { replayInvestigation } = await import("../src/replay-command.js");
+      const result = await replayInvestigation(root, args[0]);
+      console.log(JSON.stringify(result, null, 2));
+      process.exitCode = result.verified ? 0 : 1;
+    } catch (error) {
+      console.error(`could not verify investigation: ${error.message}`);
+      process.exitCode = 1;
+    }
+  },
   async deeper() {
     const target = args.join(" ").trim();
     if (!target) {
@@ -96,11 +112,15 @@ const COMMANDS = {
     else if (result.error) console.log(`could not go deeper: ${result.error}`);
     else {
       console.log(result.designChanged ? `went deeper on ${result.triage?.target || target}` : "nothing new to add");
-      if (result.codeFiles?.length) console.log(`read the code: ${result.codeFiles.length} matching files, starting at ${result.codeFiles[0]}`);
+      if (result.codeFiles?.length) console.log(`candidate and cited files: ${result.codeFiles.length}, starting at ${result.codeFiles[0]}`);
       if (result.corrections?.length) {
         console.log("the diagram disagreed with the code; corrected:");
         for (const line of result.corrections) console.log(`  - ${line}`);
-      } else if (result.codeFiles?.length) console.log("the diagram matched the code");
+      }
+      if (result.investigation) {
+        console.log(result.complete ? "investigation complete" : "partial evidence; some behavior remains unconfirmed");
+        console.log(`replay with: smartypants replay ${result.investigation.id}`);
+      }
     }
     process.exit(0);
   },
@@ -158,6 +178,7 @@ else {
 smartypants serve [--port N]      open the canvas (next free port if 4173 is taken)
 smartypants catchup [--foreground] build the diagram from the existing code (background)
 smartypants review                review what changed in the working tree now
+smartypants replay <id>           recheck source and tool outputs for an investigation
 smartypants deeper <part>         go one level deeper on a part of the diagram
 smartypants mermaid               print the diagram as Mermaid
 smartypants intent                print the compact IntentCode memory

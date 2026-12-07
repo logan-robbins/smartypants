@@ -27,11 +27,15 @@ export async function invoke(request) {
   const completion = await client.chat.completions.create({
     model: request.model || "grok-4.7",
     messages: [
-      { role: "system", content: request.instructions },
+      { role: "system", content: `${request.instructions}\nReturn JSON matching this schema: ${JSON.stringify(request.schema)}` },
       { role: "user", content: request.prompt },
     ],
     response_format: { type: "json_object" },
   });
+  request.usage = {
+    model: completion.model || request.model || SDK.model, effort: null, calls: 1,
+    inputTokens: completion.usage?.prompt_tokens || 0, outputTokens: completion.usage?.completion_tokens || 0,
+  };
   const content = completion?.choices?.[0]?.message?.content;
   return parseModelPayload(content);
 }

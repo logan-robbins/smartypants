@@ -120,8 +120,10 @@ export function rememberAtoms(intent, lines, { source = "user", budget = INTENT_
   for (const line of lines || []) {
     const atom = typeof line === "string" ? parseAtom(line) : parseAtom(formatAtom(line));
     if (!atom) continue;
-    parsed += 1;
     const existing = atoms.find((a) => atomKey(a) === atomKey(atom));
+    // Observing an implementation cannot change what the user requested.
+    if (source === "code" && existing?.src === "user" && existing.v !== atom.v) continue;
+    parsed += 1;
     if (!existing) {
       atoms.push({ ...atom, n: 1, t: turn, u: turn, src: source });
       gained.push(formatAtom(atom));
@@ -130,6 +132,7 @@ export function rememberAtoms(intent, lines, { source = "user", budget = INTENT_
     existing.u = turn;
     if (existing.v === atom.v) {
       existing.n += 1;
+      if (source === "user") existing.src = "user";
       continue;
     }
     // A user changing their mind is evolution: keep the old choice as excluded.
@@ -146,7 +149,7 @@ export function rememberAtoms(intent, lines, { source = "user", budget = INTENT_
     existing.src = source;
     gained.push(formatAtom(atom));
   }
-  const next = evict({ version: 2, turn, atoms }, budget);
+  const next = parsed ? evict({ version: 2, turn, atoms }, budget) : current;
   return { intent: next, gained, superseded, changed: parsed > 0 };
 }
 

@@ -15,6 +15,8 @@ import { heuristicAtoms, renderIntent } from "./intent.js";
 import { editFeatures, matchNode, suggestLevel, turnFeatures } from "./salience.js";
 
 export const SKIP_CONFIDENCE = 0.6;
+/** Conservative operating threshold; calibrate against held-out decisions, never as proof. */
+export const REVIEW_CONFIDENCE = 0.8;
 
 const SIGNAL = [
   { value: "arch", label: "introduces or changes a durable part, store, boundary, or flow of the system" },
@@ -37,12 +39,25 @@ const LEVEL = [
   { value: "module", label: "already discusses internals: schemas, algorithms, partitioning inside parts" },
 ];
 
-const VERDICT = [
-  { value: "conforms", label: "the code does what the intended design says, or is plumbing inside one part" },
-  { value: "diverges", label: "the code contradicts a recorded decision, constraint, flow, or node purpose" },
-  { value: "new-boundary", label: "the code creates a durable part, store, or flow the design does not have" },
-  { value: "not-architectural", label: "tests, docs, config, formatting, or small internals with no architectural effect" },
+export const EDIT_VERDICTS = [
+  { value: "conforms", label: "the complete changed behavior implements a recorded requirement, flow, or decision; no new durable boundary or contradiction" },
+  { value: "diverges", label: "the delivered behavior demonstrably contradicts an explicit recorded requirement, decision, trust boundary, dependency, persistence guarantee, or ordering constraint" },
+  { value: "new-boundary", label: "the delivered behavior introduces or removes a durable runtime part, external dependency, store, network/trust boundary, or a persistent connection not represented in the design" },
+  { value: "not-architectural", label: "the evidenced behavior changes only local internals, presentation, test, formatting, or observability, without changing a durable design fact" },
+  { value: "needs_more_evidence", label: "the full change, reachable call path, deployment/configuration, or recorded intent is insufficient to distinguish the other options; an ambiguous or unresolved choice" },
 ];
+
+export function reviewQuestion(file, pass = "full-diff") {
+  return {
+    question: [
+      `Compare the delivered change to ${file} with the recorded architecture and current intent. Assess the before/after behavior, not filenames, keywords, incidental dependencies, or intent inferred from code.`,
+      "Inspect all supplied hunks including removals. Follow changed symbols, reachable callers/callees, and configuration when provided. An unused declaration or dependency is not itself a runtime boundary. Distinguish a recorded contradiction from unrecorded architectural growth. Do not assume the absence of evidence is evidence of absence.",
+      pass === "follow-symbols-callers-config" ? "Reassess independently using the additional source spans and unresolved edges; the prior answer is not authoritative. If a relevant path or configuration is missing, choose needs_more_evidence." : "If the patch alone cannot establish the runtime effect, choose needs_more_evidence, even if one option looks likely.",
+    ].join(" "),
+    options: EDIT_VERDICTS,
+    fallback: { value: "needs_more_evidence", confidence: 0 },
+  };
+}
 
 /**
  * Selector state is deliberately small: the turn, the part names, and the head
@@ -137,20 +152,17 @@ export async function triageEdit({ event, design, intent, chooser }) {
   if (!nodes.length) return { action: "skip", reason: "no-design", owners: [], via: "local" };
   const f = editFeatures(event, design);
   if (f.quiet) return { action: "skip", reason: "quiet-path", owners: f.owners, via: "local", features: f };
-  const fallback = f.owners.length || f.arch.length
-    ? { value: "diverges", confidence: 0.3 }
-    : { value: "not-architectural", confidence: 0.5 };
   const owned = new Set(f.owners);
   const { answers, via } = await chooser.choose(
     state(`${f.path}\n${String(event.diff || event.contents || "").slice(0, 6000)}`, design, intent, {
       owners: (design.nodes || []).filter((node) => owned.has(node.id)).map((node) => `${node.name}: ${node.what} / ${node.why}`),
       intent: renderIntent(intent).slice(0, 1500),
     }),
-    { verdict: { question: "Compared with the recorded design and intent, what does this delivered code do?", options: VERDICT, fallback } },
+    { verdict: reviewQuestion(f.path) },
   );
   const verdict = answers.verdict;
   const quietVerdict = verdict.value === "conforms" || verdict.value === "not-architectural";
-  if (quietVerdict && (via !== "heuristic" ? verdict.confidence >= SKIP_CONFIDENCE : verdict.confidence >= 0.5)) {
+  if (quietVerdict && via !== "heuristic" && verdict.confidence >= REVIEW_CONFIDENCE) {
     return { action: "skip", reason: verdict.value, owners: f.owners, via, answers, features: f };
   }
   return { action: "drift", reason: verdict.value, owners: f.owners, via, answers, features: f };

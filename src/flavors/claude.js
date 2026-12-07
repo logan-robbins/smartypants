@@ -1,4 +1,4 @@
-import { READ_ONLY_TOOLS, claudeJson } from "../claude.js";
+import { claudeEffort, claudeJson } from "../claude.js";
 import { buildFlavorRequest } from "../prompts.js";
 import { parseModelPayload } from "../parse.js";
 
@@ -22,17 +22,17 @@ export function buildRequest(input) {
 }
 
 export async function invoke(request) {
+  const effort = claudeEffort(request.reasoningEffort || (request.code ? "high" : EFFORT_BY_KIND[request.kind] || (request.kind?.startsWith("catchup") ? "medium" : "low")));
   const result = await claudeJson({
     system: request.instructions,
     user: request.prompt,
     schema: request.schema,
     model: request.model || process.env.SMARTYPANTS_CLAUDE_MODEL || null,
-    // Going deeper on existing code reads it: high effort, read-only tools, run from the project root.
-    effort: request.reasoningEffort || (request.code ? "high" : EFFORT_BY_KIND[request.kind] || (request.kind?.startsWith("catchup") ? "medium" : "low")),
-    tools: request.code ? READ_ONLY_TOOLS : [],
+    // Code investigation uses the shared snapshot tool loop, not provider-native tools.
+    effort,
     cwd: request.cwd || process.cwd(),
     ...(request.timeoutMs ? { timeoutMs: request.timeoutMs } : {}),
   });
-  request.usage = { ...result.usage, cost: result.cost, elapsedMs: result.elapsedMs, model: result.model };
+  request.usage = { ...result.usage, cost: result.cost, elapsedMs: result.elapsedMs, model: result.model, effort };
   return parseModelPayload(result.json);
 }

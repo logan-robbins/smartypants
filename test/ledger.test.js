@@ -101,7 +101,7 @@ test("loading the ledger drops a stored transcript", () => {
   assert.equal(JSON.stringify(loaded).includes("FULL_TRANSCRIPT"), false);
 });
 
-test("seed draws a path sketch of the existing project and then tracks deltas", async () => {
+test("seed investigates existing source and then tracks deltas", async () => {
   const root = tempProject({ flavor: "claude", depth: "module", seed: true });
   fs.mkdirSync(path.join(root, "src", "capture"), { recursive: true });
   fs.writeFileSync(
@@ -119,9 +119,9 @@ test("seed draws a path sketch of the existing project and then tracks deltas", 
   assert.equal(first.adapterInvoked, true);
   assert.equal(first.request.seed, true);
   assert.equal(first.request.kind, "seed");
-  assert.equal(first.request.sketch.includes("src/capture/receipts.js"), true);
+  assert.equal(first.request.code, true, "explicit seed on a tiny source project uses grounded mode");
   assert.equal(first.request.sketch.includes("FULL_TRANSCRIPT_DUMP"), false);
-  assert.equal(first.request.prompt.includes("src/capture/receipts.js"), true);
+  assert.ok(first.investigation, "failed source baseline retains investigation provenance");
   assert.equal(first.request.prompt.includes("FULL_TRANSCRIPT_DUMP"), false);
   assert.equal(first.designChanged, false);
   assert.equal(readBytes(designFile(root)), null);

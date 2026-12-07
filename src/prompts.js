@@ -116,7 +116,7 @@ export function deeperInstructions(floor, taxonomy = TAXONOMY, { code = false } 
   const grounding = code
     ? [
         "This project already exists. The answer is in its code, not in a textbook design.",
-        "<code_evidence> lists the files that match the request, ranked, with outlines of the top ones. Start there, and when you can read files (Read, Grep, Glob), open them and follow imports until you know how it actually works. Do not stop at file names.",
+        "<code_evidence> is the ranked starting point, not a conclusion. Follow actual registration, caller, configuration, and dependency relationships using the shared investigation tools. Empty or incomplete retrieval is unresolved, never permission to invent a textbook expansion.",
         "Draw what the code does: the real modules, stores, caches, and flows, named the way the code names them. Put each new module under the drawn component that owns that code, which may not be the node in <deeper>; the code's location decides.",
         "Then compare with <graph>. Where the drawn diagram disagrees with the code (a part in the wrong place, a missing or wrong flow, a wrong what, why, or technology), fix it in this delta and record each fix in corrections, citing the file.",
         "Every note cites the file it came from in parentheses, and stays under 200 characters including the citation. Mark anything you could not confirm in the code as a Q atom; never present a guess as fact.",
@@ -214,6 +214,7 @@ export function buildFlavorRequest({
   target = null,
   owners = [],
   code = "",
+  existingCode = Boolean(code),
 }) {
   const kind = seed ? "seed" : event.type === "edit" ? "drift" : event.type === "deeper" ? "deepen" : "design";
   const instructions =
@@ -222,7 +223,7 @@ export function buildFlavorRequest({
       : kind === "seed"
         ? seedInstructions(floor, taxonomy)
         : kind === "deepen"
-          ? deeperInstructions(floor, taxonomy, { code: Boolean(code) })
+          ? deeperInstructions(floor, taxonomy, { code: existingCode })
           : designInstructions(floor, taxonomy);
   const focus = kind === "drift" && owners.length ? relevantIds(design, owners) : null;
   const graph = compactGraph(design, { withWhy: kind === "drift", only: focus && focus.size ? focus : undefined });
@@ -243,7 +244,7 @@ export function buildFlavorRequest({
     kind === "deepen" && target
       ? `<deeper>\n${target.id}|${target.kind}|${target.name}|${target.what}|${target.why}${target.notes?.length ? `\nnotes: ${target.notes.join("; ")}` : ""}\n</deeper>`
       : "",
-    kind === "deepen" && code ? `<code_evidence>\n${code}\n</code_evidence>` : "",
+    kind === "deepen" && existingCode ? `<code_evidence>\n${code || "No initial lexical matches. Investigate the code and report unresolved claims where evidence is missing."}\n</code_evidence>` : "",
     kind === "seed" || kind === "design" || kind === "deepen" ? `<turn>\n${event.text || ""}\n</turn>` : "",
   ]
     .filter((part) => part !== "")
@@ -261,8 +262,8 @@ export function buildFlavorRequest({
     ledger: Array.isArray(ledger) ? ledger.filter(Boolean) : [],
     intent: intent || "",
     target: target ? target.id : null,
-    schema: kind === "drift" ? DRIFT_SCHEMA : kind === "deepen" && code ? DEEPER_CODE_SCHEMA : DESIGN_SCHEMA,
-    code: kind === "deepen" && code ? true : false,
+    schema: kind === "drift" ? DRIFT_SCHEMA : kind === "deepen" && existingCode ? DEEPER_CODE_SCHEMA : DESIGN_SCHEMA,
+    code: existingCode === true,
     model: model || null,
     reasoningEffort: reasoningEffort || null,
     cwd: cwd || null,

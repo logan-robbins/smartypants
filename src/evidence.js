@@ -1,22 +1,13 @@
-/**
- * Code evidence for going deeper on a project that already has code.
- *
- * The phrase ("how the MCP credentials are managed") and the target part's
- * name become search terms. Files are ranked by how many of those terms
- * their path and contents carry, then the top files are outlined (module
- * docstring plus class, function, and type lines) inside a fixed budget,
- * so the builder starts from the real code instead of a textbook design.
- */
-import { execFileSync } from "node:child_process";
+/** Source-backed symbol retrieval for a deeper investigation. */
 import fs from "node:fs";
 import path from "node:path";
-import { isScannable, isTestFile, listFiles } from "./scan.js";
+import { listFiles, scanProject } from "./scan.js";
 
-const SOURCE = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|rb|php|cs|scala|ex|exs|swift|dart|c|cc|cpp|h|hpp|sql|prisma|proto|graphql|ya?ml|toml|tf)$/i;
 const STOP = new Set(
-  "a an and are as at be by can deeper do does done drill explain for from go goes going handle handled handles how in into is it its let look managed manage manages management me more of on or our please show tell that the their them then there these this through to up us use used uses using want we what when where which who why will with work works you your part parts piece side box diagram".split(" "),
+  "a an and are as at be by can deeper do does done drill explain for from go goes going handle handled handles how in into is it its let look managed manage manages management me more of on or our please show tell that the their them then there these this through to up us use used uses using want we what when where which who why will with work works you your part parts piece side box diagram".split(
+    " ",
+  ),
 );
-/** A few architecture words that code spells several ways. */
 const RELATED = {
   credential: ["token", "secret", "oauth", "auth"],
   auth: ["token", "oauth", "credential"],
@@ -29,16 +20,12 @@ const RELATED = {
   key: ["api_key", "virtual_key"],
 };
 export const EVIDENCE_CHARS = 24000;
-const LISTED = 40;
-const OUTLINED = 10;
-const OUTLINE_LINES = 60;
-const DECLARATION = /^\s*(?:export\s+)?(?:default\s+)?(?:pub(?:\(crate\))?\s+)?(?:async\s+)?(?:def|class|function|interface|type|enum|struct|trait|impl|func|fn|module|model|table|resource|message|service|const\s+[A-Z][A-Z0-9_]+\s*=)\b/;
-
 function stem(word) {
-  return word.replace(/(?:ies)$/, "y").replace(/(?:ses|xes)$/, (m) => m.slice(0, -2)).replace(/s$/, "");
+  return word
+    .replace(/(?:ies)$/, "y")
+    .replace(/(?:ses|xes)$/, (m) => m.slice(0, -2))
+    .replace(/s$/, "");
 }
-
-/** Search terms: the phrase's own words first, then the target's name, then related spellings. */
 export function searchTerms(phrase, targetName = "") {
   const words = (text) =>
     String(text || "")
@@ -47,109 +34,291 @@ export function searchTerms(phrase, targetName = "") {
       .split(/[^a-z0-9_]+/)
       .filter((w) => w.length >= 3 && !STOP.has(w))
       .map(stem);
-  const primary = [...new Set(words(phrase))];
-  const named = [...new Set(words(targetName))].filter((w) => !primary.includes(w));
-  const related = [...new Set(primary.flatMap((w) => RELATED[w] || []))].filter((w) => !primary.includes(w) && !named.includes(w));
+  const primary = [...new Set(words(phrase))],
+    named = [...new Set(words(targetName))].filter((w) => !primary.includes(w));
+  const related = [...new Set(primary.flatMap((w) => RELATED[w] || []))].filter(
+    (w) => !primary.includes(w) && !named.includes(w),
+  );
   return { primary, named, related };
 }
 
-function grepFiles(root, term) {
+export function sourceSpan(
+  root,
+  span,
+  readSource = (file) => fs.readFileSync(path.join(root, file), "utf8"),
+) {
   try {
-    const out = execFileSync("git", ["-C", root, "grep", "-l", "-i", "-I", "-F", "-e", term, "--", "."], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
-    return new Set(out.split("\n").filter(Boolean));
-  } catch (error) {
-    // Exit 1 means no match; anything else (not a repo) falls back to reading files.
-    return error?.status === 1 ? new Set() : null;
-  }
-}
-
-function contentHits(root, files, terms) {
-  const hits = new Map(files.map((file) => [file, new Set()]));
-  const viaGit = terms.map((term) => [term, grepFiles(root, term)]);
-  if (viaGit.every(([, found]) => found)) {
-    for (const [term, found] of viaGit) for (const file of found) hits.get(file)?.add(term);
-    return hits;
-  }
-  for (const file of files.slice(0, 6000)) {
-    let text = "";
-    try {
-      text = fs.readFileSync(path.join(root, file), "utf8").slice(0, 200000).toLowerCase();
-    } catch {
-      continue;
-    }
-    for (const term of terms) if (text.includes(term)) hits.get(file).add(term);
-  }
-  return hits;
-}
-
-/** Files ranked by how much of the request they cover, path matches first, tests last. */
-export function rankFiles(root, terms, files = listFiles(root)) {
-  const all = [...terms.primary, ...terms.named, ...terms.related];
-  if (!terms.primary.length && !terms.named.length) return [];
-  const sources = files.filter((file) => isScannable(file) && SOURCE.test(file));
-  const inContent = contentHits(root, sources, all);
-  const ranked = [];
-  for (const file of sources) {
-    const lower = file.toLowerCase();
-    const inPath = new Set(all.filter((term) => lower.includes(term)));
-    const found = new Set([...inPath, ...(inContent.get(file) || [])]);
-    const primary = terms.primary.filter((t) => found.has(t)).length;
-    if (!primary && !terms.named.some((t) => inPath.has(t))) continue;
-    const score =
-      primary * 10 +
-      terms.named.filter((t) => found.has(t)).length * 3 +
-      terms.related.filter((t) => found.has(t)).length * 2 +
-      [...inPath].reduce((sum, t) => sum + (terms.primary.includes(t) ? 6 : 2), 0);
-    ranked.push({ file, score: isTestFile(file) ? score * 0.3 : score, matched: [...found] });
-  }
-  return ranked.sort((a, b) => b.score - a.score || a.file.length - b.file.length || a.file.localeCompare(b.file));
-}
-
-/** The module docstring and declaration lines of one file, with line numbers. */
-export function outline(root, file, maxLines = OUTLINE_LINES) {
-  let lines;
-  try {
-    lines = fs.readFileSync(path.join(root, file), "utf8").split("\n");
+    const text = readSource(span.file);
+    if (typeof text !== "string") return "";
+    const lines = text.split("\n");
+    if (
+      !Number.isInteger(span.startLine) ||
+      !Number.isInteger(span.endLine) ||
+      span.startLine < 1 ||
+      span.endLine < span.startLine ||
+      span.endLine > lines.length
+    )
+      return "";
+    return lines
+      .slice(span.startLine - 1, span.endLine)
+      .map((line, i) => `${span.startLine + i}: ${line}`)
+      .join("\n");
   } catch {
     return "";
   }
-  const head = [];
-  for (let i = 0; i < Math.min(lines.length, 30); i += 1) {
-    const line = lines[i];
-    if (/^\s*(?:import|from|use|require|package|#include)\b/.test(line)) break;
-    if (line.trim()) head.push(`${i + 1}: ${line.slice(0, 160)}`);
-  }
-  const decls = [];
-  for (let i = 0; i < lines.length && decls.length < maxLines; i += 1) {
-    if (DECLARATION.test(lines[i])) decls.push(`${i + 1}: ${lines[i].trimEnd().slice(0, 160)}`);
-  }
-  return [...head.slice(0, 12), ...decls].join("\n");
 }
 
-/**
- * Evidence block for the deepen prompt, or "" when nothing in the code matches.
- * Returns { text, files } so the caller can report what was read.
- */
-export function codeEvidence(root, { phrase, target = null, budget = EVIDENCE_CHARS, files } = {}) {
-  const terms = searchTerms(phrase, target?.name);
-  const ranked = rankFiles(root, terms, files);
-  if (!ranked.length) return { text: "", files: [], terms };
-  const listed = ranked.slice(0, LISTED);
-  const parts = [
-    `search terms: ${[...terms.primary, ...terms.named].join(", ")}${terms.related.length ? ` (also ${terms.related.join(", ")})` : ""}`,
-    `${ranked.length} matching files; the ${listed.length} that cover the most terms:`,
-    ...listed.map((item) => `- ${item.file} [${item.matched.join(", ")}]`),
-  ];
-  let used = parts.join("\n").length;
-  const outlined = [];
-  for (const item of listed.slice(0, OUTLINED)) {
-    const body = outline(root, item.file);
-    if (!body) continue;
-    const block = `\n--- ${item.file}\n${body}`;
-    if (used + block.length > budget) break;
-    parts.push(block);
-    used += block.length;
-    outlined.push(item.file);
+/** Query identifiers and evidence facts, then follow real caller/callee and import edges. */
+export function rankSymbols(index, terms) {
+  const all = [...terms.primary, ...terms.named, ...terms.related];
+  if (!all.length) return [];
+  const facts = new Map();
+  for (const fact of index.facts || []) {
+    if (!facts.has(fact.source.symbol)) facts.set(fact.source.symbol, []);
+    facts.get(fact.source.symbol).push(fact.value);
   }
-  return { text: parts.join("\n"), files: listed.map((item) => item.file), outlined, terms };
+  const ranked = [];
+  for (const s of index.symbols || []) {
+    if (s.readable === false || s.kind === "module") continue;
+    const own = [s.name, ...(s.terms || []), ...(facts.get(s.id) || [])]
+      .join(" ")
+      .toLowerCase();
+    const inPath = s.file.toLowerCase(),
+      found = all.filter((term) => own.includes(term) || inPath.includes(term));
+    const primary = terms.primary.filter((term) => found.includes(term));
+    const named = terms.named.filter((term) => found.includes(term));
+    // A target-name match alone does not fabricate evidence for an unrelated requested phrase.
+    if (terms.primary.length ? !primary.length : !named.length) continue;
+    const score =
+      primary.length * 12 +
+      named.length * 3 +
+      terms.related.filter((t) => found.includes(t)).length * 2 +
+      primary.filter((t) => s.name.toLowerCase().includes(t)).length * 9 +
+      primary.filter((t) => inPath.includes(t)).length * 4 +
+      (s.reachable ? 5 : 0);
+    ranked.push({ symbol: s, score, matched: found });
+  }
+  return ranked.sort(
+    (a, b) =>
+      b.score - a.score ||
+      a.symbol.file.localeCompare(b.symbol.file) ||
+      a.symbol.startLine - b.symbol.startLine,
+  );
+}
+/** Render every source line exactly once across explicit windows. Very long individual lines
+ * are represented by consecutive column ranges rather than a silent prefix clip. */
+export function sourceWindows(text, startLine, endLine, budget) {
+  if (typeof text !== "string") return [];
+  const lines = text.split("\n");
+  if (startLine < 1 || endLine > lines.length || startLine > endLine) return [];
+  const windows = [];
+  let parts = [],
+    chars = 0,
+    first = startLine,
+    last = startLine;
+  const flush = () => {
+    if (parts.length) {
+      windows.push({ startLine: first, endLine: last, text: parts.join("\n") });
+      parts = [];
+      chars = 0;
+    }
+  };
+  for (let n = startLine; n <= endLine; n++) {
+    const line = lines[n - 1],
+      body = `${n}: ${line}`;
+    if (body.length > budget) {
+      flush();
+      const size = Math.max(1, budget - 64);
+      for (let offset = 0; offset < line.length; offset += size) {
+        const end = Math.min(line.length, offset + size);
+        windows.push({
+          startLine: n,
+          endLine: n,
+          startColumn: offset + 1,
+          endColumn: end,
+          text: `${n} [columns ${offset + 1}-${end}]: ${line.slice(offset, end)}`,
+        });
+      }
+      continue;
+    }
+    if (parts.length && chars + body.length + 1 > budget) flush();
+    if (!parts.length) first = n;
+    last = n;
+    parts.push(body);
+    chars += body.length + 1;
+  }
+  flush();
+  return windows;
+}
+
+export function coverageSummary(coverage) {
+  if (!coverage) return "coverage unavailable";
+  return `${coverage.parsed}/${coverage.files} candidate files parsed, ${coverage.reachable} reachable symbols, ${coverage.unsupported?.length || 0} unsupported, ${coverage.failed?.length || 0} failed, ${coverage.omitted?.length || 0} omitted, ${coverage.unrooted?.length || 0} not rooted, ${coverage.unresolved || 0} unresolved (${coverage.entryGaps?.length || 0} unresolved configured entries); ${coverage.inferredEntries || 0} source-inferred entry candidates. Static analysis does not prove dynamic runtime behavior.`;
+}
+
+export function packEvidenceBatches(blocks, budget) {
+  const batches = [];
+  let current = [];
+  let chars = 0;
+  for (const block of blocks) {
+    if (current.length && chars + block.length + 2 > budget) {
+      batches.push(current.join("\n\n"));
+      current = [];
+      chars = 0;
+    }
+    current.push(block);
+    chars += block.length + 2;
+  }
+  if (current.length) batches.push(current.join("\n\n"));
+  return batches;
+}
+
+/** Every returned source span is complete. Additional batches are explicit, not clipped. */
+export function codeEvidence(
+  root,
+  {
+    phrase,
+    target = null,
+    budget = EVIDENCE_CHARS,
+    files = listFiles(root),
+    semantic,
+    readSource,
+  } = {},
+) {
+  if (budget < 1024)
+    throw new Error("Code evidence budget must be at least 1024 characters");
+  const terms = searchTerms(phrase, target?.name),
+    index = semantic || scanProject(root, { files, readSource }).semantic;
+  const ranked = rankSymbols(index, terms);
+  if (!ranked.length)
+    return {
+      text: "",
+      files: [],
+      spans: [],
+      batches: [],
+      terms,
+      coverage: index.coverage,
+    };
+  const byId = new Map(index.symbols.map((s) => [s.id, s]));
+  const chosen = new Map(
+    ranked.map((r) => [
+      r.symbol.id,
+      { symbol: r.symbol, reason: `matches ${r.matched.join(", ")}` },
+    ]),
+  );
+  const queryIds = new Set(chosen.keys());
+  // Include exact incoming and outgoing call chains. A module node is expanded into its
+  // reachable source statements rather than a whole-file dump containing dead definitions.
+  const queue = [...queryIds];
+  const visited = new Set();
+  const relatedEdges = [];
+  const adjacent = new Map();
+  for (const e of index.edges)
+    for (const id of [e.source, e.target]) {
+      if (!adjacent.has(id)) adjacent.set(id, []);
+      adjacent.get(id).push(e);
+    }
+  for (let i = 0; i < queue.length; i++) {
+    const id = queue[i];
+    if (visited.has(id)) continue;
+    visited.add(id);
+    for (const e of adjacent.get(id) || []) {
+      if (
+        ![
+          "call",
+          "callback-or-argument",
+          "import",
+          "export",
+          "dynamic-import",
+          "decorator-registration",
+        ].includes(e.kind)
+      )
+        continue;
+      const other = byId.get(e.source === id ? e.target : e.source);
+      if (!other || (!other.reachable && byId.get(id)?.reachable)) continue;
+      relatedEdges.push(e);
+      if (other.readable === false || other.kind === "module") continue;
+      if (!chosen.has(other.id)) {
+        chosen.set(other.id, {
+          symbol: other,
+          reason: `${e.kind} ${e.source === id ? "callee/dependency" : "caller"} of ${byId.get(id)?.name || id}`,
+        });
+        queue.push(other.id);
+      }
+    }
+  }
+  const header = `Source evidence. Reachable symbols are connected to a configured launch/export/registration or a source-inferred entry candidate; candidates do not establish deployment. Indexed-only symbols are declarations, not proof they execute. Comments, quoted text and statically dead branches do not support runtime claims.\nSearch identifiers: ${[...terms.primary, ...terms.named].join(", ")}\nCoverage: ${coverageSummary(index.coverage)}`;
+  const spans = [],
+    blocks = [header],
+    included = new Set(),
+    read = (file) => {
+      try {
+        return readSource
+          ? readSource(file)
+          : fs.readFileSync(path.join(root, file), "utf8");
+      } catch {
+        return null;
+      }
+    };
+  for (const { symbol: s, reason } of chosen.values()) {
+    const span = {
+      file: s.file,
+      startLine: s.startLine,
+      endLine: s.endLine,
+      symbol: s.id,
+    };
+    const windows = sourceWindows(
+      read(s.file),
+      s.startLine,
+      s.endLine,
+      Math.floor(budget * 0.62),
+    );
+    if (!windows.length) continue;
+    // A single exact span can describe several symbols on one line; preserve its symbol IDs.
+    spans.push(span);
+    const key = `${s.file}:${s.startLine}:${s.endLine}`;
+    if (included.has(key)) continue;
+    included.add(key);
+    for (let i = 0; i < windows.length; i++) {
+      const window = windows[i],
+        relationIds = relatedEdges
+          .filter((e) => e.source === s.id || e.target === s.id)
+          .map((e) => e.id);
+      const evidence = index.facts
+        .filter(
+          (f) =>
+            f.source.symbol === s.id &&
+            f.source.startLine >= window.startLine &&
+            f.source.startLine <= window.endLine,
+        )
+        .map(
+          (f) =>
+            `${f.kind} ${f.value} (${f.source.startLine}-${f.source.endLine})${f.inferred ? " [inferred entry]" : ""}`,
+        );
+      const links = relationIds.length
+        ? `${relationIds.length} indexed relationships; inspect callers/relationships for symbol ID.\n`
+        : "";
+      const factText = evidence.join("; "),
+        facts =
+          factText.length <= 1000
+            ? factText
+            : `${evidence.length} indexed facts; inspect relationships by symbol ID.`;
+      blocks.push(
+        `--- ${s.file}:${window.startLine}-${window.endLine} [${s.id}; ${s.reachable ? s.reachability || "reachable" : "indexed-only"}; ${reason}${windows.length > 1 ? `; continuation ${i + 1}/${windows.length}` : ""}]\n${facts ? `Indexed facts: ${facts}\n` : ""}${links}${window.text}`,
+      );
+    }
+  }
+  const batches = packEvidenceBatches(blocks, budget - 512);
+  const remainder =
+    batches.length > 1
+      ? `\n\n${batches.length - 1} additional source windows are available in the captured index (${spans.length} matched/related spans total). Continue using symbol(query, offset), callers(symbol), relationships, and read(file,startLine,endLine) to inspect full bodies and remaining IDs; no absence conclusion from this batch.`
+      : "";
+  return {
+    text: batches[0] + remainder,
+    files: [...new Set(spans.map((span) => span.file))],
+    spans,
+    batches,
+    terms,
+    coverage: index.coverage,
+  };
 }

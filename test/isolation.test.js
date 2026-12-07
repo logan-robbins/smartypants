@@ -44,7 +44,8 @@ test("the pi builder loader does not discover project extensions", () => {
   assert.equal(plan.loader.agentDir, expectedAgentDir);
   assert.equal(plan.loader.agentDir, piAgentDir());
   assert.equal(plan.loader.agentDir.startsWith("/"), true);
-  assert.deepEqual(plan.tools, ["read"]);
+  assert.deepEqual(plan.tools, []);
+  assert.equal(plan.loader.noContextFiles, true);
   assert.equal(plan.tools.includes("write"), false);
   assert.equal(plan.tools.includes("edit"), false);
   assert.equal(plan.tools.includes("bash"), false);

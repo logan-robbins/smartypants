@@ -67,58 +67,22 @@ test("drift flags the named node once, ignores a match, and keeps an unmapped di
   assert.equal(repeat.design.unmappedFlags.length, 2);
 });
 
-test("the post-edit hook hands path and delivered contents to the configured flavor", async () => {
-  const root = tempProject({ flavor: "codex", depth: "module" });
-  const seeded = applyDesign(emptyDesign(), ledgerResult, "module");
-  saveDesign(root, seeded.design);
+test("the post-edit hook abstains when payload source is not present in the worktree", async () => {
+  const root = tempProject({ flavor: "codex", depth: "module", review: "edit" });
+  saveDesign(root, applyDesign(emptyDesign(), ledgerResult, "module").design);
   const before = fs.readFileSync(designFile(root));
-  const payload = {
-    hook_event_name: "PostToolUse",
-    tool_name: "Write",
-    tool_input: {
-      file_path: "src/capture/receipts.ts",
-      content: "export function saveReceipt() { return schedule(7); }\n",
-    },
-  };
-  const result = await silence(() =>
-    handleHook({
-      cwd: root,
-      timeoutMs: 800,
-      stdin: JSON.stringify(payload),
-    }),
-  );
-  assert.equal(result.adapterInvoked, true);
-  assert.equal(result.request.flavor, "codex");
-  assert.equal(result.request.kind, "drift");
-  assert.equal(result.request.sdk.package, "@openai/agents");
-  assert.notEqual(result.request.sdk.package, "claude-code-cli");
-  assert.equal(result.request.delivered.path, "src/capture/receipts.ts");
-  assert.equal(result.request.delivered.contents.includes("saveReceipt"), true);
-  assert.equal(result.request.prompt.includes("src/capture/receipts.ts"), true);
-  assert.equal(result.request.prompt.includes("schedule(7)"), true);
+  const result = await silence(() => handleHook({
+    cwd: root,
+    timeoutMs: 800,
+    stdin: JSON.stringify({ hook_event_name: "PostToolUse", tool_name: "Write", tool_input: { file_path: "src/capture/receipts.ts", content: "export function saveReceipt() { return schedule(7); }\n" } }),
+  }));
+  assert.equal(result.adapterInvoked, false);
+  assert.equal(result.request, null);
   assert.equal(result.designChanged, false);
+  assert.equal(result.complete, false);
+  assert.equal(result.claims[0].status, "unresolved");
   assert.deepEqual(fs.readFileSync(designFile(root)), before);
   assert.equal(loadDesign(root).nodes.find((node) => node.id === "capture").flags.length, 0);
-
-  const edit = await silence(() =>
-    handleHook({
-      cwd: root,
-      timeoutMs: 800,
-      stdin: JSON.stringify({
-        hook_event_name: "PostToolUse",
-        tool_name: "search_replace",
-        tool_input: {
-          path: "src/capture/receipts.ts",
-          old_string: "schedule(30)",
-          new_string: "schedule(7)",
-        },
-      }),
-    }),
-  );
-  assert.equal(edit.request.delivered.path, "src/capture/receipts.ts");
-  assert.equal(edit.request.delivered.diff.includes("schedule(30)"), true);
-  assert.equal(edit.request.delivered.diff.includes("schedule(7)"), true);
-  assert.equal(edit.request.flavor, "codex");
 });
 
 test("recording drift keeps the diagram's flows", async () => {
