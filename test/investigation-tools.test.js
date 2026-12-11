@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { adapterFor, FLAVOR_IDS } from "../src/flavors/index.js";
-import { executeInvestigationTool, replayInvestigationStep, runInvestigation, verifyInvestigationClaims } from "../src/investigation.js";
+import { executeInvestigationTool, investigationRelationships, replayInvestigationStep, runInvestigation, verifyInvestigationClaims } from "../src/investigation.js";
 import { architectureFingerprint, reconcileCatchup, relationshipSignatures } from "../src/reconciliation.js";
 import { createTrace } from "../src/replay.js";
 
@@ -82,4 +82,17 @@ test("complete reachability loss retires generated code even when an orphan's by
   assert.deepEqual(reconcileCatchup(changed, current, input).removedNodeIds, [node.id]);
   assert.deepEqual(reconcileCatchup(changed, current, { ...input, complete: false }).removedNodeIds, []);
   assert.deepEqual(reconcileCatchup(changed, { ...current, symbols: [main] }, input).removedNodeIds, [], "unknown symbol is not proof of lost reachability");
+});
+
+test("relationships are derived once per snapshot and semantic index, and are read-only", () => {
+  const first = investigationRelationships(snapshot, semantic);
+  assert.equal(investigationRelationships(snapshot, semantic), first);
+  assert.equal(Object.isFrozen(first) && first.every(Object.isFrozen), true);
+  assert.throws(() => { first[0].subject = "tampered"; }, TypeError);
+  const otherSemantic = { ...semantic };
+  const other = investigationRelationships(snapshot, otherSemantic);
+  assert.notEqual(other, first);
+  assert.deepEqual(other, first);
+  const otherSnapshot = { id: "fixture-2", files: new Map(snapshot.files) };
+  assert.notEqual(investigationRelationships(otherSnapshot, semantic), first);
 });
