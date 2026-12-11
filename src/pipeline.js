@@ -5,7 +5,7 @@ import { autoDeepenTarget, deeperFloor, nextLevel } from "./deeper.js";
 import { codeEvidence } from "./evidence.js";
 import { runInvestigation } from "./investigation.js";
 import { captureSnapshot, createTrace, finishTrace, materializeSnapshot, mayReadSource } from "./replay.js";
-import { scanProject, renderScan, projectSize } from "./scan.js";
+import { inScope, scanProject, renderScan, projectSize } from "./scan.js";
 import { catchupOwnsSeed, loadCatchup, runCatchup, saveCatchup } from "./catchup.js";
 import { applyDrift } from "./drift.js";
 import { loadEnvFile } from "./env.js";
@@ -123,7 +123,7 @@ export async function handleHook(options = {}) {
     const relative = path.relative(cwd, event.path);
     if (!relative.startsWith("..")) event.path = relative.split(path.sep).join("/");
   }
-  if (event.type === "edit" && event.path && !mayReadSource(cwd, event.path, config.envFile)) return inert();
+  if (event.type === "edit" && event.path && (!mayReadSource(cwd, event.path, config.envFile) || !inScope(event.path, config.include))) return inert();
   if (event.type === "user" && !String(event.text || "").trim()) return inert();
   if (event.type === "edit" && !event.path && !event.contents && !event.diff) return inert();
   if (event.type === "deeper" && !String(event.target || "").trim()) return inert();

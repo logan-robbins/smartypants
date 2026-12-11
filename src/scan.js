@@ -19,6 +19,7 @@ import path from "node:path";
 import { parseAllDocuments } from "yaml";
 import { buildSemanticIndex } from "./semantic.js";
 import { deploymentFacts } from "./deployment-evidence.js";
+import { lookupConfig } from "./config.js";
 
 const SKIP_DIRS = new Set([
   "node_modules", ".git", "dist", "build", "coverage", ".next", "vendor", "target", ".venv", "venv", "__pycache__", ".smartypants", ".turbo", ".cache",
@@ -101,6 +102,20 @@ export function isScannable(file) {
   return !file.split("/").some((part) => SKIP_DIRS.has(part));
 }
 
+/**
+ * Is a repository-relative file inside the configured `include` paths? With no
+ * include everything is. A manifest in a directory that contains an included
+ * path is also in scope, so the package that owns the included code (its name,
+ * dependencies, and entry points) is still known.
+ */
+export function inScope(file, include) {
+  if (!include) return true;
+  if (include.some((dir) => file === dir || file.startsWith(`${dir}/`))) return true;
+  if (!isManifest(file)) return false;
+  const dir = path.posix.dirname(file);
+  return dir === "." || include.some((inc) => inc.startsWith(`${dir}/`));
+}
+
 /** Manifests, Dockerfiles, and deploy files outrank everything else when a list must be capped. */
 function structural(file) {
   return isManifest(file) || DOCKERFILE.test(file) || /\.(ya?ml|tf|toml)$|(^|\/)Procfile/.test(file);
@@ -119,6 +134,11 @@ function capList(files, max) {
  * Sorted, so the same tree always gives the same list.
  */
 export function listFiles(root, max = MAX_LIST) {
+  const include = lookupConfig(root)?.include || null;
+  return include ? enumerate(root, max).filter((file) => inScope(file, include)) : enumerate(root, max);
+}
+
+function enumerate(root, max) {
   const cached = run(root, ["ls-files", "-z", "--cached", "--stage"]);
   if (cached != null) {
     const others = run(root, ["ls-files", "-z", "--others", "--exclude-standard"]);

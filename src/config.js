@@ -64,6 +64,8 @@ export function readConfig(root) {
   if (raw.envFile != null && (typeof raw.envFile !== "string" || !raw.envFile.trim())) {
     return { present: true, config: null, reason: "invalid-env-file" };
   }
+  const include = readInclude(raw.include);
+  if (include === undefined) return { present: true, config: null, reason: "invalid-include" };
   if (raw.watch != null && (
     !raw.watch || typeof raw.watch !== "object" || Array.isArray(raw.watch) ||
     !["claude", "codex"].includes(raw.watch.host) ||
@@ -91,9 +93,29 @@ export function readConfig(root) {
       envFile: raw.envFile?.trim() || null,
       watch: raw.watch ? { host: raw.watch.host, ...(raw.watch.home ? { home: path.resolve(raw.watch.home) } : { session: path.resolve(raw.watch.session) }) } : null,
       timeoutMs: readTimeout(raw.timeoutMs),
+      include,
       path: file,
     },
   };
+}
+
+/**
+ * Repository-relative paths that bound what Smartypants reads. Omitted or
+ * null reads the whole project; an empty list, an absolute path, or a path
+ * that leaves the project is invalid (undefined), never silently widened.
+ */
+function readInclude(value) {
+  if (value == null) return null;
+  if (!Array.isArray(value) || !value.length) return undefined;
+  const paths = [];
+  for (const entry of value) {
+    if (typeof entry !== "string") return undefined;
+    const clean = entry.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+    if (!clean || clean.startsWith("/") || /^[A-Za-z]:/.test(clean)) return undefined;
+    if (clean.split("/").some((part) => !part || part === "." || part === "..")) return undefined;
+    paths.push(clean);
+  }
+  return [...new Set(paths)].sort();
 }
 
 function readSeed(value) {
