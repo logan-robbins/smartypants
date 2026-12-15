@@ -112,15 +112,8 @@ const COMMANDS = {
     else if (result.error) console.log(`could not go deeper: ${result.error}`);
     else {
       console.log(result.designChanged ? `went deeper on ${result.triage?.target || target}` : "nothing new to add");
-      if (result.codeFiles?.length) console.log(`candidate and cited files: ${result.codeFiles.length}, starting at ${result.codeFiles[0]}`);
-      if (result.corrections?.length) {
-        console.log("the diagram disagreed with the code; corrected:");
-        for (const line of result.corrections) console.log(`  - ${line}`);
-      }
-      if (result.investigation) {
-        console.log(result.complete ? "investigation complete" : "partial evidence; some behavior remains unconfirmed");
-        console.log(`replay with: smartypants replay ${result.investigation.id}`);
-      }
+      if (result.codeFiles?.length) console.log(`read ${result.codeFiles.length} files, starting at ${result.codeFiles[0]}`);
+      if (result.cached) console.log("unchanged code: reused the parts drawn before");
     }
     process.exit(0);
   },

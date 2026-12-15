@@ -44,10 +44,10 @@ test("generated analysis joins two query results in a bounded subprocess and rep
 });
 
 const claim = { id: "intent:0", status: "supported", subject: "setting", relation: "env", object: "SETTINGS_URL", evidenceIds: ["read-config"], explanation: "The function reads SETTINGS_URL" };
-const empty = { isDesign: false, nodes: [], connections: [], removeNodeIds: [], removeConnectionIds: [], corrections: [], intent: [], claims: [], toolCalls: [] };
+const empty = { isDesign: false, nodes: [], connections: [], removeNodeIds: [], removeConnectionIds: [], intent: [], claims: [], toolCalls: [] };
 test("every flavor uses the same observed tool loop and independent verification request", async () => {
   for (const flavor of FLAVOR_IDS) {
-    const request = adapterFor(flavor).buildRequest({ config: { flavor }, floor: "module", event: { type: "deeper", text: "setting lookup" }, design: { nodes: [] }, existingCode: true });
+    const request = adapterFor(flavor).buildRequest({ config: { flavor }, floor: "module", seed: true, event: { type: "user", text: "setting lookup" }, design: { nodes: [] }, existingCode: true });
     let calls = 0;
     const adapter = { ...adapterFor(flavor), async invoke(invocation) {
       calls++;
