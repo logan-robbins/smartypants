@@ -48,8 +48,9 @@ export function claudeArgs({ schema, systemFile, model, effort }) {
     "--disable-slash-commands",
     "--no-session-persistence",
     "--permission-mode", "dontAsk",
-    // Structured output is returned through a tool round trip, so one answer is two turns.
-    "--max-turns", "2",
+    // Structured output is returned through a tool round trip, so one answer is two turns;
+    // a schema-validation retry costs one more each (52 of 850 live calls hit a limit of 2).
+    "--max-turns", "4",
   ];
   if (model) args.push("--model", model);
   const level = claudeEffort(effort);

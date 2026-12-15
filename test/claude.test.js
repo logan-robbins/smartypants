@@ -255,7 +255,7 @@ test("native tools are never enabled in Claude, including read-only ones", () =>
   const value = (flag) => args[args.indexOf(flag) + 1];
   assert.equal(value("--tools"), "");
   assert.equal(args.includes("--allowedTools"), false);
-  assert.equal(value("--max-turns"), "2");
+  assert.equal(value("--max-turns"), "4");
   assert.equal(value("--permission-mode"), "dontAsk");
   assert.equal(claudeArgs({ schema: {}, systemFile: "s" })[claudeArgs({ schema: {}, systemFile: "s" }).indexOf("--tools") + 1], "");
 });

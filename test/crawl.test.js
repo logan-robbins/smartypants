@@ -18,7 +18,7 @@ import { applyDesign, emptyDesign, loadDesign, saveDesign } from "../src/model.j
 import { handleHook } from "../src/pipeline.js";
 import { loadStats } from "../src/stats.js";
 import { captureSnapshot, loadTrace } from "../src/replay.js";
-import { investigationRelationships } from "../src/investigation.js";
+import { investigationRelationships, verifyInvestigationClaims } from "../src/investigation.js";
 import { replayInvestigation } from "../src/replay-command.js";
 import { boundaries, listFiles, renderScan, scanProject } from "../src/scan.js";
 
@@ -284,7 +284,10 @@ function cite(id, record) {
 }
 function fixtureRelations(root) {
   const snapshot = captureSnapshot(root);
-  return investigationRelationships(snapshot, scanProject(root, { files: [...snapshot.files.keys()] }).semantic).filter((r) => r.reachable || r.configured);
+  const semantic = scanProject(root, { files: [...snapshot.files.keys()] }).semantic;
+  const files = new Map(semantic.symbols.map((symbol) => [symbol.id, symbol.file]));
+  return investigationRelationships(snapshot, semantic).filter((r) => r.reachable || r.configured)
+    .map((r) => ({ ...r, files: [...r.evidence.map((span) => span.file), ...[r.subject, r.object].filter((key) => files.has(key)).map((key) => files.get(key))] }));
 }
 function responder(root, drawing, { failUnit = null, reject = () => false, failSynthesis = false } = {}) {
   const records = fixtureRelations(root);
@@ -301,7 +304,12 @@ function responder(root, drawing, { failUnit = null, reject = () => false, failS
     }
     const unit = body.messages[1].content.match(/<unit path="([^"]+)"/)?.[1];
     if (unit === failUnit) return { status: 500, error: "worker read failed" };
-    const record = records.find((r) => r.unit === unit && (r.category === "entry" || r.category === "fact")) || records.find((r) => r.unit === unit);
+    // A sectioned unit is read one section at a time: cite only that section's own evidence.
+    const section = body.messages[1].content.match(/<section path="([^"]+)" kind="([^"]+)"/);
+    const shown = [...body.messages[1].content.matchAll(/^--- (.+?) \[\d+-\d+[;\]]/gm)].map((m) => m[1]);
+    const inSection = (r) => !section || r.files.some((file) => shown.includes(file));
+    const mine = records.filter((r) => r.unit === unit && inSection(r));
+    const record = mine.find((r) => r.category === "entry" || r.category === "fact") || mine[0];
     return { ...unitNote(unit), toolCalls: [], claims: record ? [cite("unit", record)] : [] };
   };
 }
@@ -522,4 +530,66 @@ test("catch-up reads a unit's evidence batches in parallel, bounded by concurren
     if (previous === undefined) delete process.env.META_BASE_URL;
     else process.env.META_BASE_URL = previous;
   }
+});
+
+// A package of many modules is read one module at a time, never its tests,
+// benchmarks, or UI; synthesis draws only from the verified section notes.
+function sectionResponder(root) {
+  const records = fixtureRelations(root);
+  return (body) => {
+    if (isVerifier(body)) return { verdicts: JSON.parse(body.messages[1].content).map((proof) => ({ id: proof.id, status: proof.negative ? "contradicted" : "supported", reason: "Fixture verifier examines the provided source" })) };
+    const prompt = body.messages[1].content;
+    if (isSynthesis(body)) {
+      const notes = new Map([...prompt.matchAll(/evidence (section:\S+) \(subject "([^"]+)", relation "describes", object "([^"]+)"\)/g)].map((m) => [m[2], { id: m[1], subject: m[2], object: m[3] }]));
+      const cite = (claim, note) => ({ id: claim, status: "supported", subject: note.subject, relation: "describes", object: note.object, evidenceIds: [note.id], explanation: "Verified section note" });
+      const tool = { ...system, id: "tool", name: "Tool", what: "Runs the pipeline steps from the command line", why: "One console script owns the run" };
+      const store = node("store", "Result Store", { parentId: "tool", what: "Writes results to a local file", why: "Keeps persistence apart from the steps" });
+      const proposal = answer([tool, store]);
+      proposal.claims.push(cite("node:tool", notes.get(".#configuration")), cite("node:store", notes.get("src/tool/store")));
+      return proposal;
+    }
+    const section = prompt.match(/<section path="([^"]+)" kind="([^"]+)">/)[1];
+    const shown = [...prompt.matchAll(/^--- (.+?) \[\d+-\d+[;\]]/gm)].map((m) => m[1]);
+    const record = records.find((r) => r.files.some((file) => shown.includes(file)));
+    const claim = { id: "unit", status: "supported", subject: record.subject, relation: record.kind, object: record.object, evidenceIds: [record.id], explanation: "Section's own relationship" };
+    return { ...unitNote(section), toolCalls: [], claims: [claim] };
+  };
+}
+
+test("catch-up reads a package one module at a time, only the included source", async () => {
+  const root = copy("python-package", { git: true });
+  await withMeta(sectionResponder(root), async (meta) => {
+    const result = await catchup(root);
+    assert.equal(result.error, null);
+    const readers = meta.requests.filter(isUnit).map((body) => body.messages[1].content);
+    const modules = ["src/tool/cli.py", ...Array.from({ length: 13 }, (_, i) => `src/tool/m${String(i + 1).padStart(2, "0")}.py`), "src/tool/store"];
+    const sections = readers.map((prompt) => {
+      assert.equal(prompt.match(/<section /g).length, 1, "each reader sees exactly one section");
+      return prompt.match(/<section path="([^"]+)"/)[1];
+    });
+    assert.deepEqual([...new Set(sections)].sort(), [".#configuration", ...modules].sort());
+    for (const prompt of readers) {
+      const section = prompt.match(/<section path="([^"]+)"/)[1];
+      const shown = [...prompt.matchAll(/^--- (.+?) \[\d+-\d+[;\]]/gm)].map((m) => m[1]);
+      assert.ok(shown.length, `${section} shows source`);
+      for (const file of shown) assert.ok(section === ".#configuration" ? file === "pyproject.toml" : file === section || file.startsWith(`${section}/`), `${section} reader was shown ${file}`);
+    }
+    for (const body of meta.requests) {
+      const text = JSON.stringify(body.messages);
+      for (const outside of ["tests/test_cli.py", "benchmarks/bench.py", "ui/src/App.tsx", "ui/package.json"]) assert.equal(text.includes(outside), false, `${outside} reached a model`);
+    }
+    const state = loadCatchup(root);
+    assert.equal(state.state, "done");
+    assert.deepEqual(state.units[0].sections.map((s) => [s.path, s.status]).sort(), [".#configuration", ...modules].sort().map((p) => [p, "read"]));
+    assert.deepEqual(loadDesign(root).nodes.map((n) => n.name).sort(), ["Result Store", "Tool"]);
+    assert.equal((await replayInvestigation(root, state.investigation)).verified, true);
+    // A cited note must be exactly a claim the run verified.
+    const trace = loadTrace(root, state.investigation);
+    const snapshot = captureSnapshot(root);
+    const context = { semantic: scanProject(root, { files: [...snapshot.files.keys()] }).semantic };
+    assert.equal(verifyInvestigationClaims(snapshot, trace, context), true);
+    const step = trace.steps.find((s) => s.tool === "validate" && s.input.notes);
+    step.input.notes[0].claimId = "calls:0"; // same proof text; no verified claim behind it
+    assert.equal(verifyInvestigationClaims(snapshot, trace, context), false);
+  });
 });

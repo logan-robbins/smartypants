@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { adapterFor, FLAVOR_IDS } from "../src/flavors/index.js";
-import { executeInvestigationTool, investigationRelationships, replayInvestigationStep, runInvestigation, verifyInvestigationClaims } from "../src/investigation.js";
+import { executeInvestigationTool, investigationRelationships, replayInvestigationStep, runInvestigation, validateInvestigation, verifyInvestigationClaims } from "../src/investigation.js";
 import { architectureFingerprint, reconcileCatchup, relationshipSignatures } from "../src/reconciliation.js";
 import { createTrace } from "../src/replay.js";
 
@@ -95,4 +95,20 @@ test("relationships are derived once per snapshot and semantic index, and are re
   assert.deepEqual(other, first);
   const otherSnapshot = { id: "fixture-2", files: new Map(snapshot.files) };
   assert.notEqual(investigationRelationships(otherSnapshot, semantic), first);
+});
+
+test("a section reader proves only from its own section", () => {
+  const records = new Map(investigationRelationships(snapshot, semantic).map((r) => [r.id, r]));
+  const describe = (scope, id) => {
+    const r = records.get(id);
+    const parsed = { name: "Main Module", blurb: "Starts the app", what: "Starts the app", why: "One entry point", runs: "inside app", tier: "service", zone: "", exposes: [], calls: [], intent: [],
+      claims: [{ id: "unit", status: "supported", subject: r.subject, relation: r.kind, object: r.object, evidenceIds: [id], explanation: "cited" }] };
+    const verdicts = [{ id: "unit", status: "supported", reason: "spans show it" }];
+    return validateInvestigation(snapshot, semantic, { parsed, verdicts, mode: "unit", unit: { path: ".", scope } }).claims.find((c) => c.id === "unit").status;
+  };
+  assert.equal(describe(["main.js"], "entry-main"), "supported");
+  assert.equal(describe(["main.js"], "read-config"), "unresolved", "settings.js evidence cannot describe main.js");
+  assert.equal(describe(["settings.js"], "entry-main"), "unresolved", "main.js evidence cannot describe settings.js");
+  assert.equal(describe(["settings.js"], "call-setting"), "supported", "a call into the section's own symbol counts");
+  assert.equal(describe(undefined, "read-config"), "supported", "a whole unit reads all of its evidence");
 });

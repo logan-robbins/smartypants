@@ -237,6 +237,8 @@ const VERIFY_INSTRUCTIONS = [
   "For each flow verify both named endpoints and the exact action in that direction. An import, topic name, dependency, environment setting, comment, test, example or inactive definition cannot prove a runtime transfer.",
   "For a flag, correction or removal return contradicted only for explicit conflicting behavior in the same scope as a supplied previous fact or user requirement. Positive evidence of a second behavior does not prove the first was removed.",
   "Use unresolved for partial support, missing context, alternatives, unexplained constants or unverified rationale. For each verdict give a short reason tied to a specific operand or span.",
+  "read holds the exact source the proposer was shown for a unit or section description; judge that description against read and the relationships together. A why that says the evidence does not state the reason is an explicit unknown.",
+  "A relationship of kind describes is a section note that already passed this audit against its own source; its summary (name, what, why, runs, tier, zone) is established. A calls relationship from a note is an established call of that section. A part whose assertions restate or summarize the notes it cites is supported; one asserting more than its notes and spans show is not.",
 ].join("\n");
 
 function proposalItems(input) {
@@ -279,8 +281,33 @@ function uniqueById(rows) {
   return found;
 }
 
+/** True when `file` is `scope` or lies under it ("." holds everything). */
+function within(file, scope) {
+  return scope === "." || file === scope || file.startsWith(`${scope}/`);
+}
+
+/**
+ * Verified section notes as citable records. Each carries the source spans of
+ * the claim that verified it; a note whose spans are not in the snapshot is
+ * dropped, and replay checks every note against the claim it came from.
+ */
+function noteRelationships(snapshot, notes) {
+  const out = [];
+  for (const note of array(notes)) {
+    if (!note || typeof note.id !== "string" || !note.id.startsWith("section:") || !["describes", "calls"].includes(note.kind)) continue;
+    const spans = array(note.evidence);
+    const evidence = spans.map((span) => checkedSpan(snapshot, span)).filter(Boolean);
+    if (!evidence.length || evidence.length !== spans.length) continue;
+    out.push({ id: note.id, kind: note.kind, subject: string(note.subject), object: string(note.object),
+      subjectName: `section ${string(note.subject)} of unit ${string(note.unit)}`, objectName: stableJSON(note.summary ?? note.object),
+      unit: string(note.unit), reachable: true, evidence, category: "note", configured: false });
+  }
+  return out;
+}
+
 function proposalChecks(snapshot, semantic, input) {
-  const records = new Map(investigationRelationships(snapshot, semantic).map((r) => [r.id, r]));
+  const records = new Map([...investigationRelationships(snapshot, semantic), ...noteRelationships(snapshot, input.notes)].map((r) => [r.id, r]));
+  const symbolFile = new Map(array(semantic?.symbols).map((symbol) => [symbol.id, symbol.file]));
   const proposed = uniqueById(array(input.parsed?.claims));
   const items = proposalItems(input);
   const unique = uniqueById(items);
@@ -293,7 +320,13 @@ function proposalChecks(snapshot, semantic, input) {
     if (eligible) {
       eligible = cited.every((r) => r.reachable || r.category === "fact" && r.configured === true);
       if (item.negative && !item.previous) eligible = false;
-      if (input.mode === "unit" && !cited.some((r) => r.unit === input.unit?.path)) eligible = false;
+      const scope = array(input.unit?.scope);
+      const outside = array(input.unit?.outside);
+      const inSection = (file) => (!scope.length || scope.some((part) => within(file, part))) && !outside.some((part) => within(file, part));
+      // A section's reader proves only from its own section: a relationship whose
+      // span, or whose subject or object symbol, lies in it.
+      const touches = (r) => r.evidence.some((span) => inSection(span.file)) || [r.subject, r.object].some((key) => symbolFile.has(key) && inSection(symbolFile.get(key)));
+      if (input.mode === "unit" && !cited.some((r) => r.unit === input.unit?.path && touches(r))) eligible = false;
       if (item.id.startsWith("flow:") || item.id.startsWith("calls:")) {
         // A declaration or a resource setting alone cannot establish that two parts communicate.
         eligible &&= anchor.category === "edge" || /^(?:calls?|publishes|consumes|subscribes|reads|writes|sends|receives|routes-to|forwards-to)$/.test(anchor.kind);
@@ -305,10 +338,12 @@ function proposalChecks(snapshot, semantic, input) {
 
 function proofInput(snapshot, check) {
   const { item, cited } = check;
-  return { ...item, relationships: cited.map((r) => ({
+  const { spans, ...related } = item.related && typeof item.related === "object" ? item.related : { spans: null };
+  const read = item.id === "unit" ? array(spans).map((span) => checkedSpan(snapshot, span)).filter(Boolean).map((span) => ({ ...span, text: spanText(snapshot, span) })) : [];
+  return { ...item, related: item.related && typeof item.related === "object" ? related : item.related, relationships: cited.map((r) => ({
     kind: r.kind, subject: r.subjectName, object: r.objectName, unit: r.unit,
     spans: r.evidence.map((s) => ({ ...s, text: spanText(snapshot, s) })),
-  })) };
+  })), ...(read.length ? { read } : {}) };
 }
 
 export function validateInvestigation(snapshot, semantic, input) {
@@ -427,6 +462,9 @@ export function verifyInvestigationClaims(snapshot, trace, context) {
       }
     }
     if (step.tool !== "validate") continue;
+    // A cited section note must be exactly a claim an earlier step verified.
+    const same = (a, b) => stableJSON(array(a).map(({ file, startLine, endLine }) => [file, startLine, endLine])) === stableJSON(array(b).map(({ file, startLine, endLine }) => [file, startLine, endLine]));
+    for (const note of array(step.input.notes)) if (!claims.some((claim) => claim.status === "supported" && claim.id === note.claimId && same(claim.evidence, note.evidence))) return false;
     const verdicts = uniqueById(array(step.input.verdicts));
     for (const check of proposalChecks(snapshot, context.semantic, step.input)) {
       const verdict = verdicts.get(check.item.id);
@@ -448,7 +486,7 @@ function withDeadline(promise, remaining) {
 }
 
 /** An explicit bounded tool loop. No flavor gets direct access to user files. */
-export async function runInvestigation({ adapter, request, snapshot, semantic, trace, design = {}, intent = "", unit = null, mode = "design", focusFiles = [], timeoutMs = 300000 }) {
+export async function runInvestigation({ adapter, request, snapshot, semantic, trace, design = {}, intent = "", unit = null, mode = "design", focusFiles = [], notes = [], timeoutMs = 300000 }) {
   const deadline = Date.now() + timeoutMs;
   const usage = [];
   const steps = [];
@@ -472,7 +510,8 @@ export async function runInvestigation({ adapter, request, snapshot, semantic, t
     return (recent.length < steps.length ? "(Earlier tool results omitted from the current prompt; re-query their IDs if needed.)\n" : "") + recent.join("\n");
   }
   try {
-    const initial = { ...(unit ? { unit: unit.path } : focusFiles.length ? { files: focusFiles } : {}), limit: 24 };
+    const shown = unit?.spans?.length ? [...new Set(unit.spans.map((span) => span.file))] : [];
+    const initial = { ...(unit ? { unit: unit.path, ...(shown.length ? { files: shown } : {}) } : focusFiles.length ? { files: focusFiles } : {}), limit: 24 };
     tool("relationships", initial);
     let answer = null;
     let completed = false;
@@ -509,7 +548,9 @@ export async function runInvestigation({ adapter, request, snapshot, semantic, t
         tool(call.tool, input || {});
       }
     }
-    const input = { parsed: completed ? answer : { claims: array(answer?.claims) }, design, intent, mode, unit: unit ? { path: unit.path } : null };
+    const input = { parsed: completed ? answer : { claims: array(answer?.claims) }, design, intent, mode,
+      unit: unit ? { path: unit.path, ...(unit.scope ? { scope: unit.scope } : {}), ...(unit.outside ? { outside: unit.outside } : {}), ...(unit.spans ? { spans: unit.spans } : {}) } : null,
+      ...(array(notes).length ? { notes } : {}) };
     const checked = await verifyProposals({ adapter, request: { ...request, cwd: workspace, investigation: true, code: false }, snapshot, semantic, trace, input, timeoutMs: Math.max(1, deadline - Date.now()) });
     usage.push(...checked.usage);
     return { ...checked.validated, completed, usage };
