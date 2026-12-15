@@ -126,3 +126,11 @@ test("prose that names a tool reaches its handler, the method it delegates to, a
   assert.equal(text.includes("PLAIN_WORD_MARKER"), false, "a plain English word names no plain function");
   assert.deepEqual(resolveLinks(evidence, [{ ref: method.ref, startLine: 0, endLine: 0 }]), [{ file: "src/svc/engine.py", startLine: 6, endLine: 7, symbol: "place" }]);
 });
+
+test("a linked tool handler reaches the method it delegates to through an object the index cannot type", () => {
+  const { snapshot, semantic } = loadExplainSource(toolProject());
+  const evidence = nodeEvidence(snapshot, semantic, [{ file: "src/svc/server.py", startLine: 12, endLine: 12 }]);
+  const method = evidence.blocks.find((b) => /Engine\.place \(the \.place\(\) that handler svc_place delegates to\)/.test(b.label));
+  assert.deepEqual([method.file, method.startLine, method.endLine], ["src/svc/engine.py", 6, 7]);
+  assert.equal(renderEvidence(evidence).includes("CHARGE_MARKER"), true);
+});

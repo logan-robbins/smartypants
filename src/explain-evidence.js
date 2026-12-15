@@ -127,25 +127,35 @@ const isDefinition = (s) => (s.kind === "function" || s.kind === "class") && !s.
 const REGISTRATION = /^\s*@[A-Za-z_][\w]*(?:\.[A-Za-z_]\w*)+\s*\(/;
 
 /**
- * What the words in linked prose name, in order of mention:
+ * The code behind a node's links that the index has no edge to. Words in linked prose, in order of mention:
  *   a code-like name (snake_case, camelCase)  -> the module-level function or class of that name
  *   any word                                  -> its registered handler: a module-level function
  *                                                under a registration decorator, named `word` or `prefix_word`
- *   a registered handler                      -> the `.word(...)` method it delegates to
+ *   a registered handler, named or linked     -> the `.word(...)` method it delegates to
  * A word naming more than MAX_NAMED definitions names nothing.
  */
-function namedInProse(snapshot, semantic, links, symbols) {
-  const defs = (semantic?.symbols || []).filter((s) => isDefinition(s) && snapshot.files.has(s.file) && !links.some((link) => overlaps(s, link)));
+function namedOrDelegated(snapshot, semantic, links, symbols) {
+  const all = (semantic?.symbols || []).filter((s) => isDefinition(s) && snapshot.files.has(s.file));
+  const isLinked = (s) => links.some((link) => overlaps(s, link));
+  const defs = all.filter((s) => !isLinked(s));
   const topLevel = defs.filter((s) => symbols.get(s.parent)?.kind === "module");
-  const handlers = topLevel.filter((s) => s.kind === "function" && REGISTRATION.test(linesOf(snapshot, s.file)[s.startLine - 1] || ""));
+  const isHandler = (s) => s.kind === "function" && symbols.get(s.parent)?.kind === "module" && REGISTRATION.test(linesOf(snapshot, s.file)[s.startLine - 1] || "");
+  const handlers = topLevel.filter(isHandler);
   const methods = defs.filter((s) => s.kind === "function" && symbols.get(s.parent)?.kind === "class");
+  const found = [];
+  const take = (s, why) => { if (!found.some((f) => f.symbol.id === s.id)) found.push({ symbol: s, why }); };
+  const delegate = (handler, word) => {
+    const body = linesOf(snapshot, handler.file).slice(handler.startLine - 1, handler.endLine).join("\n");
+    if (!new RegExp(`\\.${word}\\s*\\(`).test(body)) return;
+    const delegates = methods.filter((s) => s.name === word);
+    if (delegates.length && delegates.length <= MAX_NAMED) for (const s of delegates) take(s, `the .${word}() that handler ${handler.name} delegates to`);
+  };
+  for (const handler of all.filter((s) => isLinked(s) && isHandler(s))) delegate(handler, handler.name.replace(/^[a-z0-9]+_(?=\w)/i, ""));
   const words = [];
   for (const link of links) {
     const text = linesOf(snapshot, link.file).slice(link.startLine - 1, link.endLine).join("\n");
     for (const word of proseOf(link.file, text).match(/[A-Za-z_][A-Za-z0-9_]{2,}/g) || []) if (!words.some((w) => w.toLowerCase() === word.toLowerCase())) words.push(word);
   }
-  const found = [];
-  const take = (s, why) => { if (!found.some((f) => f.symbol.id === s.id)) found.push({ symbol: s, why }); };
   for (const word of words) {
     const lower = word.toLowerCase();
     const exact = CODE_LIKE.test(word) ? topLevel.filter((s) => s.name === word) : [];
@@ -155,10 +165,7 @@ function namedInProse(snapshot, semantic, links, symbols) {
     if (!handled.length || handled.length > MAX_NAMED) continue;
     for (const handler of handled) {
       take(handler, `registered handler for "${lower}" named in linked text`);
-      const body = linesOf(snapshot, handler.file).slice(handler.startLine - 1, handler.endLine).join("\n");
-      if (!new RegExp(`\\.${lower}\\s*\\(`).test(body)) continue;
-      const delegates = methods.filter((s) => s.name === lower);
-      if (delegates.length && delegates.length <= MAX_NAMED) for (const s of delegates) take(s, `the .${lower}() that handler ${handler.name} delegates to`);
+      delegate(handler, lower);
     }
   }
   return found;
@@ -176,7 +183,7 @@ export function nodeEvidence(snapshot, semantic, links) {
     addSpan(c, snapshot, semantic, link, link.symbol ? `linked ${link.symbol}` : `linked ${link.file}`, link.symbol || null);
   }
   const symbols = new Map((semantic?.symbols || []).map((s) => [s.id, s]));
-  const named = namedInProse(snapshot, semantic, links, symbols);
+  const named = namedOrDelegated(snapshot, semantic, links, symbols);
   for (const { symbol, why } of named) {
     const lines = linesOf(snapshot, symbol.file);
     const text = numbered(lines, symbol.startLine, symbol.endLine);
