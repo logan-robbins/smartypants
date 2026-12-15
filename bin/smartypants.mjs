@@ -124,37 +124,6 @@ const COMMANDS = {
     }
     process.exit(0);
   },
-  async explain() {
-    const ids = args.filter((arg) => arg !== "--json");
-    const started = Date.now();
-    try {
-      const { createExplainer } = await import("../src/explain.js");
-      const { trail, level } = await createExplainer(root).open(ids);
-      if (args.includes("--json")) {
-        console.log(JSON.stringify({ trail, level }, null, 2));
-      } else {
-        const link = (l) => `${l.file}:${l.startLine}-${l.endLine}`;
-        console.log(trail.join(" > "));
-        console.log(level.kind === "top" ? `${level.name}: ${level.oneLine}` : `${level.title}: ${level.summary}`);
-        for (const a of level.audience || []) console.log(`  who: ${a.who} — ${a.how} [${a.links.map(link).join(", ")}]`);
-        for (const item of level.items) {
-          console.log(`\n[${item.id}] ${item.title}`);
-          for (const [label, value] of [["", item.plain], ["in", item.comesIn], ["does", item.happens], ["decides", item.decides], ["out", item.goesOut], ["kept", item.keptIn], ["why", item.why]]) {
-            if (value) console.log(`  ${label ? `${label}: ` : ""}${value}`);
-          }
-          for (const rule of item.rules || []) console.log(`  rule: ${rule}`);
-          for (const limit of item.limits || []) console.log(`  limit: ${limit}`);
-          console.log(`  code: ${item.links.map(link).join(", ")}${item.deeper ? "" : " (nothing deeper)"}`);
-        }
-        const u = level.usage || {};
-        console.log(`\n${level.cached ? "cached" : "generated"}: read ${level.read.files.length} files (${level.read.shown}/${level.read.blocks} blocks shown); ${u.model || "model"} $${(u.cost ?? 0).toFixed(4)}, ${Math.round((u.elapsedMs || 0) / 1000)} s; this run ${Math.round((Date.now() - started) / 1000)} s`);
-      }
-      process.exit(0);
-    } catch (error) {
-      console.error(`could not explain: ${error.message}`);
-      process.exit(1);
-    }
-  },
   mermaid() {
     const config = lookupConfig(root);
     process.stdout.write(toMermaid(canvasModel(loadDesign(root), config?.depth)));
@@ -211,7 +180,6 @@ smartypants catchup [--foreground] build the diagram from the existing code (bac
 smartypants review                review what changed in the working tree now
 smartypants replay <id>           recheck source and tool outputs for an investigation
 smartypants deeper <part>         go one level deeper on a part of the diagram
-smartypants explain [id ...]      what the product does and how, one level per id (--json)
 smartypants mermaid               print the diagram as Mermaid
 smartypants intent                print the compact IntentCode memory
 smartypants drift                 list where the code left the intent

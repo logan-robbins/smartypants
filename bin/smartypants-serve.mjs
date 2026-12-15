@@ -6,7 +6,6 @@ import { fileURLToPath } from "node:url";
 import { lookupConfig } from "../src/config.js";
 import { canvasModel, loadDesign, placeNode, releaseNode, saveDesign } from "../src/model.js";
 import { loadCatchup } from "../src/catchup.js";
-import { createExplainer } from "../src/explain.js";
 import { loadIntent, renderIntent, intentTokens } from "../src/intent.js";
 import { toMermaid } from "../src/mermaid.js";
 import { handleHook } from "../src/pipeline.js";
@@ -81,60 +80,11 @@ function currentModel() {
 const JSON_TYPE = "application/json; charset=utf-8";
 let pending = 0;
 
-/**
- * Explanation levels open in the background: a request waits briefly (a cached
- * level answers at once), otherwise it gets 202 and polls the same URL.
- */
-let explainer = null;
-const explaining = new Map();
-const EXPLAIN_WAIT_MS = 300;
-
-function explainJob(ids) {
-  const key = ids.join("/");
-  let job = explaining.get(key);
-  if (!job) {
-    explainer ||= createExplainer(projectRoot);
-    job = { state: "running", startedAt: Date.now() };
-    job.promise = explainer.open(ids).then(
-      (result) => Object.assign(job, { state: "done", result }),
-      (error) => Object.assign(job, { state: "error", error: error instanceof Error ? error.message : String(error) }),
-    );
-    explaining.set(key, job);
-  }
-  return { key, job };
-}
-
-async function serveExplain(url, res) {
-  const raw = new URL(url, "http://localhost").searchParams.get("path") || "";
-  const ids = raw.split("/").filter(Boolean);
-  let started;
-  try {
-    started = explainJob(ids);
-  } catch (error) {
-    send(res, 400, JSON.stringify({ state: "error", error: error.message }), JSON_TYPE);
-    return;
-  }
-  const { key, job } = started;
-  await Promise.race([job.promise, new Promise((resolve) => setTimeout(resolve, EXPLAIN_WAIT_MS))]);
-  if (job.state === "running") {
-    send(res, 202, JSON.stringify({ state: "running", path: ids, seconds: Math.round((Date.now() - job.startedAt) / 1000) }), JSON_TYPE);
-    return;
-  }
-  // A finished job is answered once; the next open re-reads the cache, so an edit is seen.
-  explaining.delete(key);
-  if (job.state === "error") send(res, 500, JSON.stringify({ state: "error", path: ids, error: job.error }), JSON_TYPE);
-  else send(res, 200, JSON.stringify({ state: "done", root: projectRoot, ...job.result }), JSON_TYPE);
-}
-
 const server = http.createServer((req, res) => {
   const url = req.url || "/";
   if (url.startsWith("/design.json")) {
     const catchup = loadCatchup(projectRoot);
     send(res, 200, JSON.stringify({ ...currentModel(), busy: pending > 0 || catchup?.state === "running", ...(catchup ? { catchup } : {}) }), JSON_TYPE);
-    return;
-  }
-  if (url.startsWith("/explain.json")) {
-    serveExplain(url, res).catch((error) => send(res, 500, JSON.stringify({ state: "error", error: error.message }), JSON_TYPE));
     return;
   }
   if (url.startsWith("/design.mmd")) {
