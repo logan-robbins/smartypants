@@ -22,7 +22,7 @@ export function buildRequest(input) {
 }
 
 export async function invoke(request) {
-  const effort = claudeEffort(request.reasoningEffort || (request.code ? "high" : EFFORT_BY_KIND[request.kind] || (request.kind?.startsWith("catchup") ? "medium" : "low")));
+  const effort = claudeEffort(request.reasoningEffort || (request.code ? "high" : EFFORT_BY_KIND[request.kind] || "low"));
   const result = await claudeJson({
     system: request.instructions,
     user: request.prompt,

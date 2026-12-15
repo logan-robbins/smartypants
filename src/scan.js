@@ -1079,7 +1079,6 @@ export function scanProject(root, options = {}) {
 
 /** Units in the order a staff engineer would draw them: running parts first, packages they import next, the rest last. */
 export const ROLE_WEIGHT = { service: 100, worker: 95, frontend: 90, mobile: 80, desktop: 75, app: 70, cli: 60, library: 30, workspace: 8, docs: 6, tooling: 4, test: 3, example: 2 };
-export const RUNTIME_ROLES = new Set(["service", "worker", "frontend", "mobile", "desktop", "app", "cli"]);
 
 export function unitScore(unit) {
   return (ROLE_WEIGHT[unit.role] ?? 50)

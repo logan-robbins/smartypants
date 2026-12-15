@@ -10,7 +10,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { recordInvocation, stableJSON } from "./replay.js";
-import { reconcileCatchup } from "./reconciliation.js";
 
 const MAX_ROWS = 40;
 const MAX_LINES = 120;
@@ -28,7 +27,7 @@ const TOOL_NAMES = ["read", "search", "symbol", "callers", "relationships", "reg
 const CLAIM_SCHEMA = {
   type: "object", additionalProperties: false,
   properties: {
-    id: { type: "string", description: "node:<id>, flow:<id>, note:<node-id>:<zero-based index>, intent:<index>, correction:<index>, removeNode:<id>, removeFlow:<id>, unit, exposes:<index>, calls:<index>" },
+    id: { type: "string", description: "node:<id>, flow:<id>, note:<node-id>:<zero-based index>, intent:<index>, correction:<index>, removeNode:<id>, removeFlow:<id>" },
     status: { type: "string", enum: ["supported", "contradicted", "unresolved"] },
     subject: { type: "string", description: "Exact subject key from a returned relationship record" },
     relation: { type: "string", description: "Exact relation kind from a returned relationship record" },
@@ -47,7 +46,7 @@ export function investigationSchema(answerSchema) {
         type: "array", description: "When evidence is missing, request up to five tools. Leave answer arrays empty until evidence suffices. Empty when final.",
         items: { type: "object", additionalProperties: false, properties: { tool: { type: "string", enum: TOOL_NAMES }, input: { type: "string", description: "One JSON object encoded as a string" } }, required: ["tool", "input"] },
       },
-      claims: { type: "array", items: CLAIM_SCHEMA, description: "One exact relationship-backed claim for each proposed mutation, note, correction, intent atom, and unit relationship." },
+      claims: { type: "array", items: CLAIM_SCHEMA, description: "One exact relationship-backed claim for each proposed mutation, note, correction, and intent atom." },
     },
     required: [...answerSchema.required, "toolCalls", "claims"],
   };
@@ -59,7 +58,7 @@ export const INVESTIGATION_INSTRUCTIONS = [
   'Tool input is a JSON object encoded in a string. read {"file":"relative/path","startLine":10,"endLine":35}; search {"query":"literal","prefix":"optional directory"}; symbol {"query":"symbol name or ID"}; callers {"symbol":"exact symbol ID"}; relationships {"query":"optional case-insensitive text","unit":"optional exact unit path","files":["exact file"],"kind":"optional exact relation","subject":"optional exact key","object":"optional exact key","offset":0,"limit":20}; registrations and config accept the same filters. Query results explicitly indicate when truncated. Read actual source spans and follow callers/config before reaching a conclusion.',
   'script {"steps":[{"tool":"relationships","input":{"kind":"call"}},{"op":"select","from":0,"field":"subject","equals":"symbol-id"},{"op":"project","from":1,"fields":["subject","object"]},{"op":"count","from":2}]}. Generate bounded analysis programs to answer specific questions of the snapshot; steps may query any other shared tool, select rows by exact value, project fields, deduplicate, count, or group counts. To join previous result sets, use {"op":"join","from":0,"with":1,"leftField":"object","rightField":"subject"}. Programs have at most 12 steps. No arbitrary code execution or access to the OS.',
   "Cite the exact subject, relation, object, and returned relationship IDs in claims. A claim is supported only if those endpoints and the relationship actually occur. For a flow those endpoints must be the fromId and toId nodes' names/responsibilities in that direction, not merely related files. For a node (including its parent), tie its responsibility to a reachable runtime symbol, entry, or concrete relationship. For every note, intent atom, correction, and removal, cite its own relationship; corrections/removals need explicit contradictory evidence about the OLD fact, not missing search hits.",
-  "The id identifies the output being judged: node:<id>, flow:<id>, note:<node-id>:<zero-based index>, intent:<index>, correction:<index>, removeNode:<id>, removeFlow:<id>; drift uses flag:<zero-based-index> with contradicted status for an observed change conflicting with recorded intent; unit reader: unit, exposes:<index>, calls:<index>, intent:<index>. Return claimed outcomes supported, contradicted, or unresolved; unresolved proposals stay in the report, not durable design/intent. Leave uncertain items out and report unresolved claims. Do not interpret bounded search, missing evidence, unsupported languages, or unread units as evidence that something was removed. When enough evidence has been gathered, return toolCalls: [].",
+  "The id identifies the output being judged: node:<id>, flow:<id>, note:<node-id>:<zero-based index>, intent:<index>, correction:<index>, removeNode:<id>, removeFlow:<id>; drift uses flag:<zero-based-index> with contradicted status for an observed change conflicting with recorded intent; Return claimed outcomes supported, contradicted, or unresolved; unresolved proposals stay in the report, not durable design/intent. Leave uncertain items out and report unresolved claims. Do not interpret bounded search, missing evidence, unsupported languages, or unread units as evidence that something was removed. When enough evidence has been gathered, return toolCalls: [].",
 ].join("\n");
 
 /** Per-snapshot caches: a captured snapshot and its semantic index never change. */
@@ -249,25 +248,18 @@ function proposalItems(input) {
     flags.forEach((f, i) => add(`flag:${i}`, f, { node: nodes.get(f.nodeId), intent: input.intent }, null, true));
     return items;
   }
-  if (input.mode === "unit") {
-    const { name, what, why, runs, blurb, tier, zone } = p;
-    add("unit", { name, what, why, runs, blurb, tier, zone }, null, input.unit);
-    array(p.exposes).forEach((v, i) => add(`exposes:${i}`, v, null, input.unit));
-    array(p.calls).forEach((v, i) => add(`calls:${i}`, v, null, input.unit));
-  } else {
-    for (const node of array(p.nodes)) {
-      const { notes, ...value } = node;
-      add(`node:${node.id}`, value, null, { parent: nodes.get(node.parentId)?.name });
-      array(notes).forEach((v, i) => add(`note:${node.id}:${i}`, v, null, { node: node.name }));
-    }
-    for (const flow of array(p.connections)) {
-      add(`flow:${flow.id}`, flow, null, { from: nodes.get(flow.fromId)?.name, to: nodes.get(flow.toId)?.name });
-    }
-    for (const id of array(p.removeNodeIds)) add(`removeNode:${id}`, id, array(input.design?.nodes).find((n) => n.id === id), null, true);
-    for (const id of array(p.removeConnectionIds)) add(`removeFlow:${id}`, id, array(input.design?.connections).find((f) => f.id === id), null, true);
-    array(p.corrections).forEach((v, i) => add(`correction:${i}`, v, input.design, null, true));
+  for (const node of array(p.nodes)) {
+    const { notes, ...value } = node;
+    add(`node:${node.id}`, value, null, { parent: nodes.get(node.parentId)?.name });
+    array(notes).forEach((v, i) => add(`note:${node.id}:${i}`, v, null, { node: node.name }));
   }
-  array(p.intent).forEach((v, i) => add(`intent:${i}`, v, null, input.unit));
+  for (const flow of array(p.connections)) {
+    add(`flow:${flow.id}`, flow, null, { from: nodes.get(flow.fromId)?.name, to: nodes.get(flow.toId)?.name });
+  }
+  for (const id of array(p.removeNodeIds)) add(`removeNode:${id}`, id, array(input.design?.nodes).find((n) => n.id === id), null, true);
+  for (const id of array(p.removeConnectionIds)) add(`removeFlow:${id}`, id, array(input.design?.connections).find((f) => f.id === id), null, true);
+  array(p.corrections).forEach((v, i) => add(`correction:${i}`, v, input.design, null, true));
+  array(p.intent).forEach((v, i) => add(`intent:${i}`, v));
   return items;
 }
 
@@ -293,8 +285,7 @@ function proposalChecks(snapshot, semantic, input) {
     if (eligible) {
       eligible = cited.every((r) => r.reachable || r.category === "fact" && r.configured === true);
       if (item.negative && !item.previous) eligible = false;
-      if (input.mode === "unit" && !cited.some((r) => r.unit === input.unit?.path)) eligible = false;
-      if (item.id.startsWith("flow:") || item.id.startsWith("calls:")) {
+      if (item.id.startsWith("flow:")) {
         // A declaration or a resource setting alone cannot establish that two parts communicate.
         eligible &&= anchor.category === "edge" || /^(?:calls?|publishes|consumes|subscribes|reads|writes|sends|receives|routes-to|forwards-to)$/.test(anchor.kind);
       }
@@ -336,31 +327,21 @@ export function validateInvestigation(snapshot, semantic, input) {
     return { parsed: { diverges: flags.length > 0, flags, nodeId: flags[0]?.nodeId || "", intent: flags[0]?.intent || "", difference: flags[0]?.difference || "" }, claims, coverage: semantic?.coverage || null };
   }
   next.intent = array(p.intent).filter((_, i) => ok(`intent:${i}`));
-  if (input.mode === "unit") {
-    next.exposes = array(p.exposes).filter((_, i) => ok(`exposes:${i}`));
-    next.calls = array(p.calls).filter((_, i) => ok(`calls:${i}`));
-    if (!ok("unit")) {
-      for (const key of ["what", "why", "blurb", "runs", "tier", "zone"]) next[key] = "";
-      next.name = input.unit?.path || "";
-      next.unresolved = true;
+  const allowed = new Set(array(input.design?.nodes).map((n) => n.id));
+  const nodes = [];
+  for (const kind of ["system", "component", "module"]) {
+    for (const n of array(p.nodes).filter((n) => n.kind === kind && ok(`node:${n.id}`))) {
+      if (kind !== "system" && !allowed.has(n.parentId)) continue;
+      nodes.push({ ...n, notes: array(n.notes).filter((_, i) => ok(`note:${n.id}:${i}`)) });
+      allowed.add(n.id);
     }
-  } else {
-    const allowed = new Set(array(input.design?.nodes).map((n) => n.id));
-    const nodes = [];
-    for (const kind of ["system", "component", "module"]) {
-      for (const n of array(p.nodes).filter((n) => n.kind === kind && ok(`node:${n.id}`))) {
-        if (kind !== "system" && !allowed.has(n.parentId)) continue;
-        nodes.push({ ...n, notes: array(n.notes).filter((_, i) => ok(`note:${n.id}:${i}`)) });
-        allowed.add(n.id);
-      }
-    }
-    next.nodes = nodes;
-    next.connections = array(p.connections).filter((f) => ok(`flow:${f.id}`) && allowed.has(f.fromId) && allowed.has(f.toId));
-    next.removeNodeIds = array(p.removeNodeIds).filter((id) => ok(`removeNode:${id}`, "contradicted"));
-    next.removeConnectionIds = array(p.removeConnectionIds).filter((id) => ok(`removeFlow:${id}`, "contradicted"));
-    next.corrections = array(p.corrections).filter((_, i) => ok(`correction:${i}`, "contradicted"));
-    next.isDesign = p.isDesign === true && Boolean(nodes.length || next.connections.length || next.removeNodeIds.length || next.removeConnectionIds.length);
   }
+  next.nodes = nodes;
+  next.connections = array(p.connections).filter((f) => ok(`flow:${f.id}`) && allowed.has(f.fromId) && allowed.has(f.toId));
+  next.removeNodeIds = array(p.removeNodeIds).filter((id) => ok(`removeNode:${id}`, "contradicted"));
+  next.removeConnectionIds = array(p.removeConnectionIds).filter((id) => ok(`removeFlow:${id}`, "contradicted"));
+  next.corrections = array(p.corrections).filter((_, i) => ok(`correction:${i}`, "contradicted"));
+  next.isDesign = p.isDesign === true && Boolean(nodes.length || next.connections.length || next.removeNodeIds.length || next.removeConnectionIds.length);
   return { parsed: next, claims, coverage: semantic?.coverage || null };
 }
 
@@ -409,7 +390,6 @@ export async function verifyProposals({ adapter, request, snapshot, semantic, tr
 }
 
 export function replayInvestigationStep(snapshot, step, { semantic }) {
-  if (step.tool === "reconcile") return reconcileCatchup(snapshot, semantic, step.input);
   return step.tool === "validate" ? validateInvestigation(snapshot, semantic, step.input) : executeInvestigationTool(snapshot, semantic, step.tool, step.input);
 }
 export function verifyInvestigationClaims(snapshot, trace, context) {
@@ -448,7 +428,7 @@ function withDeadline(promise, remaining) {
 }
 
 /** An explicit bounded tool loop. No flavor gets direct access to user files. */
-export async function runInvestigation({ adapter, request, snapshot, semantic, trace, design = {}, intent = "", unit = null, mode = "design", focusFiles = [], timeoutMs = 300000 }) {
+export async function runInvestigation({ adapter, request, snapshot, semantic, trace, design = {}, intent = "", mode = "design", focusFiles = [], timeoutMs = 300000 }) {
   const deadline = Date.now() + timeoutMs;
   const usage = [];
   const steps = [];
@@ -472,7 +452,7 @@ export async function runInvestigation({ adapter, request, snapshot, semantic, t
     return (recent.length < steps.length ? "(Earlier tool results omitted from the current prompt; re-query their IDs if needed.)\n" : "") + recent.join("\n");
   }
   try {
-    const initial = { ...(unit ? { unit: unit.path } : focusFiles.length ? { files: focusFiles } : {}), limit: 24 };
+    const initial = { ...(focusFiles.length ? { files: focusFiles } : {}), limit: 24 };
     tool("relationships", initial);
     let answer = null;
     let completed = false;
@@ -509,7 +489,7 @@ export async function runInvestigation({ adapter, request, snapshot, semantic, t
         tool(call.tool, input || {});
       }
     }
-    const input = { parsed: completed ? answer : { claims: array(answer?.claims) }, design, intent, mode, unit: unit ? { path: unit.path } : null };
+    const input = { parsed: completed ? answer : { claims: array(answer?.claims) }, design, intent, mode };
     const checked = await verifyProposals({ adapter, request: { ...request, cwd: workspace, investigation: true, code: false }, snapshot, semantic, trace, input, timeoutMs: Math.max(1, deadline - Date.now()) });
     usage.push(...checked.usage);
     return { ...checked.validated, completed, usage };

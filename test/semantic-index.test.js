@@ -4,9 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { scanProject, listFiles } from "../src/scan.js";
+import { scanProject } from "../src/scan.js";
 import { codeEvidence } from "../src/evidence.js";
-import { unitFileBatches } from "../src/catchup.js";
 
 function project(t, files, tracked = []) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "sp-semantic-"));
@@ -136,18 +135,7 @@ test("a complete later symbol body is retrieved in batches rather than lost on a
     "main.js": `import { reconcile } from './engine.js';\nreconcile();`,
     "engine.js": `${lines}\nexport function reconcile() {\n${hugeBody}\n  const result = 'exact-last-body-line';\n  return result;\n}\n`,
   });
-  const files = listFiles(root),
-    scan = scanProject(root),
-    unit = scan.units[0];
-  const batches = unitFileBatches(root, unit, files, scan.units, scan.semantic);
-  assert.ok(batches.length > 1);
-  assert.ok(batches.every((b) => b.length <= 14000));
-  assert.ok(
-    batches.some(
-      (b) => b.includes("exact-last-body-line") && b.includes("1604: }"),
-    ),
-  );
-  assert.ok(batches.some((b) => b.includes("continuation 2/")));
+  const scan = scanProject(root);
   const evidence = codeEvidence(root, {
     phrase: "reconcile",
     semantic: scan.semantic,

@@ -12,7 +12,6 @@ import { applyDesign, emptyDesign, loadDesign, readableName, saveDesign } from "
 import { normalizePayload } from "../src/normalize.js";
 import { handleHook } from "../src/pipeline.js";
 import { captureSnapshot } from "../src/replay.js";
-import { investigationRelationships } from "../src/investigation.js";
 import { boundaries, inScope, isInfraFile, listFiles, renderScan, scanProject } from "../src/scan.js";
 import { buildScene } from "../src/scene.js";
 import { reviewTurn, turnChanges, recordReviewed, fileDiff, reviewContext, persistTurnReview, replayTurnStep } from "../src/turnend.js";
@@ -263,56 +262,52 @@ function mockMeta(respond) {
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, requests, url: `http://127.0.0.1:${server.address().port}/v1` })));
 }
 
-test("catch-up reads each code unit, then verifies baseline tiers, zones and flows", async () => {
+test("catch-up draws the top level from entry points and infrastructure in one call, with code links on every part", async () => {
   const root = gitRepo(shop);
   fs.writeFileSync(path.join(root, "smartypants.config.json"), JSON.stringify({ flavor: "meta", depth: "auto", seed: true }));
-  const snapshot = captureSnapshot(root);
-  const records = investigationRelationships(snapshot, scanProject(root, { files: [...snapshot.files.keys()] }).semantic).filter((r) => r.reachable || r.configured);
-  const relation = (kind, object, unit) => records.find((r) => r.kind === kind && r.object === object && (!unit || r.unit === unit));
-  const route = relation("route", "POST /orders", "services/api");
-  const dbImage = relation("configures-image", "postgres:16");
-  const dbNet = records.find((r) => r.kind === "configures-network" && r.subject.endsWith(":db") && r.object === "data");
-  const apiNamespace = records.find((r) => r.kind === "configures-namespace" && r.subject.includes("Deployment/orders-api"));
-  const pg = records.find((r) => r.kind === "calls" && r.object === "pg.query" && r.subject === route.subject);
-  const orders = relation("table-access", "orders", "services/api");
-  const cite = (id, ...refs) => { assert.ok(refs.every(Boolean)); return { id, status: "supported", subject: refs[0].subject, relation: refs[0].kind, object: refs[0].object, evidenceIds: refs.map((r) => r.id), explanation: "Actual indexed source/configuration relationship" }; };
+  const ref = (prompt, file) => prompt.match(new RegExp(`\\[(R\\d+)\\] ${file.replace(/[./]/g, "\\$&")}:`))?.[1];
   const meta = await mockMeta((body) => {
-    const schema = body.response_format.json_schema.name;
-    if (schema === "smartypants_evidence_verifier") return { verdicts: JSON.parse(body.messages[1].content).map((proof) => ({ id: proof.id, status: "supported", reason: "Verified fixture relationship and source span" })) };
-    if (schema === "smartypants_design") return {
-      isDesign: true,
-      nodes: [
-        { id: "shop", name: "Shop", blurb: "Online store", tier: "service", zone: "", kind: "system", grain: "system", parentId: "", shape: "service", what: "Serves products and orders", why: "Contains the API and deployed data services", notes: [] },
-        { id: "api", name: "Orders API (Express)", blurb: "Serves products and orders", tier: "api", zone: "k8s ns shop", kind: "component", grain: "component", parentId: "shop", shape: "service", what: "Serves catalog and orders", why: "Separates HTTP order handling from storage", notes: [] },
-        { id: "db", name: "Orders Database (Postgres)", blurb: "Stores products and orders", tier: "database", zone: "compose net data", kind: "component", grain: "component", parentId: "shop", shape: "store", what: "Runs Postgres 16", why: "Order queries use persistent PostgreSQL", notes: [] },
+    const prompt = body.messages[1].content;
+    assert.ok(body.response_format.json_schema.schema.properties.system, "catch-up asks for the top level only");
+    const api = ref(prompt, "services/api/src/server.js");
+    const compose = ref(prompt, "docker-compose.yml");
+    const part = (id, name, links, extra) => ({ id, name, blurb: name, what: `${name} does its job`, why: `${name} is its own part`, tier: "service", zone: "k8s ns shop", shape: "service", links, ...extra });
+    return {
+      system: { name: "Shop", blurb: "Online store", what: "Serves products and orders", why: "One boundary for the store", zone: "", links: [{ ref: api, startLine: 0, endLine: 0 }] },
+      components: [
+        part("api", "Orders API (Express)", [{ ref: api, startLine: 1, endLine: 10 }], { tier: "api" }),
+        part("db", "Orders Database (Postgres)", [{ ref: compose, startLine: 17, endLine: 18 }], { tier: "database", shape: "store", zone: "compose net data" }),
       ],
-      connections: [{ id: "a-d", fromId: "api", toId: "db", kind: "data", label: "write orders" }], removeNodeIds: [], removeConnectionIds: [], intent: ["D db postgres"], toolCalls: [],
-      claims: [cite("node:shop", route), cite("node:api", route, apiNamespace), cite("node:db", dbImage, dbNet), cite("flow:a-d", pg, orders, dbImage), cite("intent:0", dbImage)],
+      connections: [{ from: "api", to: "db", kind: "data", label: "write orders" }],
     };
-    const unit = body.messages[1].content.match(/<unit path="([^"]+)"/)?.[1];
-    const record = records.find((r) => r.unit === unit && r.category === "entry") || records.find((r) => r.unit === unit);
-    return { name: unit, blurb: "Unit entry", what: "Runs the declared unit", why: "Its entry is configured", runs: "own process", tier: "service", zone: "", exposes: [], calls: [], intent: [], toolCalls: [], claims: [cite("unit", record)] };
   });
   const previous = process.env.META_BASE_URL;
   process.env.META_BASE_URL = meta.url;
   process.env.META_API_KEY ||= "test";
   try {
     const result = await quiet(() => handleHook({ cwd: root, event: { type: "catchup" }, timeoutMs: 20000 }));
+    assert.equal(result.error, null);
     assert.equal(result.designChanged, true);
-    const units = meta.requests.filter((r) => r.response_format.json_schema.name === "smartypants_catchup_unit");
-    assert.equal(new Set(units.map((r) => r.messages[1].content.match(/<unit path="([^"]+)"/)[1])).size, 3);
-    assert.equal(units.some((r) => r.messages[1].content.includes('app.post("/orders"')), true);
-    const synth = meta.requests.find((r) => r.response_format.json_schema.name === "smartypants_design");
-    assert.equal(synth.messages[1].content.includes("public entry: Ingress shop"), true);
-    assert.equal(synth.reasoning_effort, "high");
+    assert.equal(meta.requests.length, 1);
+    const prompt = meta.requests[0].messages[1].content;
+    assert.equal(prompt.includes("image: postgres:16"), true, "infrastructure is read");
+    assert.equal(prompt.includes('app.post("/orders"'), true, "the entry point is read");
+    assert.equal(prompt.includes("KafkaConsumer"), false, "a module that is not an entry point waits for go deeper");
     const design = loadDesign(root);
     assert.equal(design.seeded, true);
-    assert.equal(design.nodes.find((n) => n.id === "db").zone, "compose net data");
-    assert.equal(design.nodes.find((n) => n.id === "api").tier, "api");
-    assert.deepEqual(design.connections.map((flow) => flow.id), ["a-d"]);
+    assert.equal(design.level, "component");
+    assert.deepEqual(design.nodes.map((n) => [n.id, n.kind, n.parentId]), [["shop", "system", null], ["api", "component", "shop"], ["db", "component", "shop"]]);
+    const db = design.nodes.find((n) => n.id === "db");
+    assert.deepEqual([db.tier, db.zone, db.shape, db.notes], ["database", "compose net data", "store", ["docker-compose.yml:17-18"]]);
+    assert.deepEqual(design.connections.map((c) => [c.fromId, c.toId, c.label]), [["api", "db", "write orders"]]);
     const state = loadCatchup(root);
-    assert.equal(state.state, "done");
-    assert.ok(state.calls >= 8);
+    assert.deepEqual([state.state, state.calls, state.cached], ["done", 1, false]);
+    assert.match(state.message, /Drew Shop and 2 parts from 10 entry and infrastructure files/);
+
+    const again = await quiet(() => handleHook({ cwd: root, event: { type: "catchup" }, timeoutMs: 20000 }));
+    assert.equal(meta.requests.length, 1, "unchanged code reuses the level");
+    assert.equal(again.designChanged, false);
+    assert.equal(loadCatchup(root).cached, true);
   } finally {
     meta.server.close();
     if (previous === undefined) delete process.env.META_BASE_URL;

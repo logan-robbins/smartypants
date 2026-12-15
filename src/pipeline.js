@@ -6,7 +6,8 @@ import { codeEvidence } from "./evidence.js";
 import { runInvestigation } from "./investigation.js";
 import { captureSnapshot, createTrace, finishTrace, materializeSnapshot, mayReadSource } from "./replay.js";
 import { inScope, scanProject, renderScan, projectSize } from "./scan.js";
-import { catchupOwnsSeed, loadCatchup, runCatchup, saveCatchup } from "./catchup.js";
+import { catchupOwnsSeed, runCatchup, saveCatchup } from "./catchup.js";
+import { createExplainer } from "./explain.js";
 import { applyDrift } from "./drift.js";
 import { loadEnvFile } from "./env.js";
 import { adapterFor } from "./flavors/index.js";
@@ -145,7 +146,7 @@ export async function handleHook(options = {}) {
   const selectorUsage = [];
   const chooser = options.chooser || createChooser(config, { record: (usage) => selectorUsage.push(usage) });
 
-  if (event.type === "catchup") return runCatchupEvent({ cwd, config, adapter, started, timeoutMs });
+  if (event.type === "catchup") return runCatchupEvent({ cwd, config, started });
   if (event.type === "turn-end") return runTurnEnd({ cwd, config, adapter, chooser, selectorUsage, started, timeoutMs, options });
   // With turn-end review, single edits wait for the end of the turn.
   if (event.type === "edit" && config.review === "turn") return inert();
@@ -379,19 +380,23 @@ export async function handleHook(options = {}) {
   }
 }
 
-async function runCatchupEvent({ cwd, config, adapter, started, timeoutMs }) {
+/** A level's model usage as a stats builder entry; a cached level cost nothing. */
+function levelUsage(level) {
+  if (level.cached) return null;
+  const u = level.usage || {};
+  return { inputTokens: u.inputTokens || 0, outputTokens: u.outputTokens || 0, cost: u.cost || 0, model: u.model || null, elapsedMs: u.elapsedMs || 0 };
+}
+
+/** Catch-up draws the top level from entry points and infrastructure (catchup.js, explain.js). */
+async function runCatchupEvent({ cwd, config, started }) {
   console.error(`smartypants flavor=${config.flavor} kind=catchup`);
   try {
-    const result = await runCatchup({ root: cwd, config, adapter, withGuard: withBuilderGuard, timeoutMs: Math.max(timeoutMs, 120000) });
-    const total = (key) => (result.usage || []).reduce((sum, u) => sum + (u[key] || 0), 0);
-    const builder = { inputTokens: total("inputTokens"), outputTokens: total("outputTokens"), reasoningTokens: total("reasoningTokens"), cost: result.state.cost || 0 };
-    recordTurn(cwd, { kind: "catchup", action: "catchup", reason: "code", via: "local", selector: [], builder, builderCalls: result.state.calls || 1, ms: Date.now() - started });
-    return { exitCode: 0, inert: false, adapterInvoked: true, request: null, error: null, designChanged: result.changed, catchup: result.state };
+    const result = await withBuilderGuard(() => runCatchup({ root: cwd, explainer: createExplainer(cwd), auto: config.auto }));
+    const builder = levelUsage(result.level);
+    recordTurn(cwd, { kind: "catchup", action: "catchup", reason: result.level.cached ? "cached" : "code", via: "local", selector: [], builder, builderCalls: 1, ms: Date.now() - started });
+    return { exitCode: 0, inert: false, adapterInvoked: !result.level.cached, request: null, error: null, designChanged: result.changed, catchup: result.state };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    // Units read before the failure were still paid for.
-    const spent = loadCatchup(cwd);
-    if (spent?.calls) recordTurn(cwd, { kind: "catchup", action: "catchup", reason: "failed", via: "local", selector: [], builder: { cost: spent.cost }, builderCalls: spent.calls || 1, ms: Date.now() - started });
     saveCatchup(cwd, { state: "failed", error: message, message: `Catch-up failed: ${message}` });
     console.error(`smartypants: catch-up failed (${message})`);
     return { exitCode: 0, inert: false, adapterInvoked: true, request: null, error: message, designChanged: false };
