@@ -8,6 +8,8 @@ import { FLOORS, normalizeFloor } from "./taxonomy.js";
 export const CONFIG_FILENAME = "smartypants.config.json";
 
 const TIMEOUT_CAP_MS = 120000;
+/** Upper bound on parallel catch-up model calls: past this a provider rate limit, not the pool, sets the pace. */
+const MAX_CONCURRENCY = 32;
 const REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 function readTimeout(value) {
@@ -64,6 +66,9 @@ export function readConfig(root) {
   if (raw.envFile != null && (typeof raw.envFile !== "string" || !raw.envFile.trim())) {
     return { present: true, config: null, reason: "invalid-env-file" };
   }
+  if (raw.concurrency != null && !(Number.isInteger(raw.concurrency) && raw.concurrency >= 1 && raw.concurrency <= MAX_CONCURRENCY)) {
+    return { present: true, config: null, reason: "invalid-concurrency" };
+  }
   const include = readInclude(raw.include);
   if (include === undefined) return { present: true, config: null, reason: "invalid-include" };
   if (raw.watch != null && (
@@ -94,6 +99,7 @@ export function readConfig(root) {
       watch: raw.watch ? { host: raw.watch.host, ...(raw.watch.home ? { home: path.resolve(raw.watch.home) } : { session: path.resolve(raw.watch.session) }) } : null,
       timeoutMs: readTimeout(raw.timeoutMs),
       include,
+      concurrency: raw.concurrency ?? null,
       path: file,
     },
   };
