@@ -166,6 +166,12 @@ test("include is normalized, and an empty, absolute, or escaping include leaves 
   }
 });
 
+test("concurrency must be an integer from 1 to 32", () => {
+  assert.equal(readConfig(tempProject({ flavor: "meta", concurrency: 12 })).config.concurrency, 12);
+  assert.equal(readConfig(tempProject({ flavor: "meta" })).config.concurrency, null);
+  for (const concurrency of [0, 33, 2.5, "8"]) assert.equal(readConfig(tempProject({ flavor: "meta", concurrency })).reason, "invalid-concurrency");
+});
+
 test("an invalid flavor invokes none and does not fall through", async () => {
   const root = tempProject({ flavor: "gpt" });
   const found = readConfig(root);

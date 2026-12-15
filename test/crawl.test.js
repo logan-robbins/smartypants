@@ -477,3 +477,49 @@ test("catch-up keeps design intact when the worktree changes during synthesis", 
     assert.equal((await replayInvestigation(root, state.investigation)).reason, "snapshot-changed");
   });
 });
+
+test("catch-up reads a unit's evidence batches in parallel, bounded by concurrency", async () => {
+  const root = copy("turbo-monorepo", { git: true });
+  const server = path.join(root, "apps/api/src/server.js");
+  const padding = Array.from({ length: 900 }, (_, i) => `  const step${i} = await Promise.resolve(${i}); // order line ${i} keeps the handler long`).join("\n");
+  fs.writeFileSync(server, fs.readFileSync(server, "utf8").replace('app.post("/orders", async (req, res) => {\n', `app.post("/orders", async (req, res) => {\n${padding}\n`));
+  execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "long handler"], { cwd: root, stdio: "ignore" });
+  fs.writeFileSync(path.join(root, "smartypants.config.json"), JSON.stringify({ flavor: "meta", depth: "auto", seed: true, include: ["apps/api"], concurrency: 3 }));
+  const respond = responder(root, answer([system, node("api", "Orders API")]));
+  let inFlight = 0;
+  let peak = 0;
+  const requests = [];
+  const http_ = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      const parsed = JSON.parse(body);
+      requests.push(parsed);
+      const unitCall = isUnit(parsed);
+      if (unitCall) peak = Math.max(peak, ++inFlight);
+      setTimeout(() => {
+        if (unitCall) inFlight -= 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ model: parsed.model, choices: [{ finish_reason: "stop", message: { content: JSON.stringify(respond(parsed)) } }], usage: { prompt_tokens: 400, completion_tokens: 80 } }));
+      }, 60);
+    });
+  });
+  await new Promise((resolve) => http_.listen(0, "127.0.0.1", resolve));
+  const previous = process.env.META_BASE_URL;
+  process.env.META_BASE_URL = `http://127.0.0.1:${http_.address().port}/v1`;
+  process.env.META_API_KEY ||= "test";
+  try {
+    const result = await catchup(root);
+    assert.equal(result.error, null);
+    const batches = new Set(requests.filter(isUnit).filter((b) => b.messages[1].content.includes('<unit path="apps/api"')).map((b) => b.messages[1].content.match(/Evidence batch (\d+)\/(\d+)/).slice(1).join("/")));
+    assert.ok(batches.size >= 4, `expected several apps/api batches, got ${[...batches]}`);
+    assert.equal(peak, 3);
+    const state = loadCatchup(root);
+    assert.equal(state.state, "done");
+    assert.equal(state.units.find((unit) => unit.path === "apps/api").batches, batches.size);
+  } finally {
+    http_.close();
+    if (previous === undefined) delete process.env.META_BASE_URL;
+    else process.env.META_BASE_URL = previous;
+  }
+});
