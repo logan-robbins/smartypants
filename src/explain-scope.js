@@ -48,11 +48,14 @@ export function inExplainScope(scope, file) {
  * The project as the explainer sees it: a snapshot of exactly the source and
  * infrastructure files (the only text a prompt can contain), and the semantic
  * index over them, with manifests added so console scripts and bins resolve.
+ * A `previous` load of the same unchanged snapshot lends its index.
  */
-export function loadExplainSource(root) {
+export function loadExplainSource(root, previous = null) {
   const scope = explainScope(root);
   if (!scope.source.length) throw new Error(`no source files in the explainer's scope under ${root} (include: ${JSON.stringify(scope.include)})`);
   const snapshot = captureSnapshot(root, [...scope.source, ...scope.infra]);
-  const semantic = scanProject(root, { files: [...scope.source, ...scope.infra, ...scope.manifests] }).semantic;
+  const semantic = previous?.snapshot.id === snapshot.id
+    ? previous.semantic
+    : scanProject(root, { files: [...scope.source, ...scope.infra, ...scope.manifests] }).semantic;
   return { scope, snapshot, semantic };
 }
