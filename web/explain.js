@@ -45,12 +45,13 @@
       return '<li class="who"><strong>' + esc(a.who) + "</strong><span>" + esc(a.how) + "</span>" + links(a.links, data.root) + "</li>";
     }).join("");
     var caps = level.items.map(function (item, i) {
-      return '<li><a class="cap" href="' + hashFor(ids.concat(item.id)) + '">' +
+      return '<li><article class="cap">' +
         '<span class="num">' + (i + 1) + "</span>" +
         "<h3>" + esc(item.title) + "</h3>" +
         '<p class="plain">' + esc(item.plain) + "</p>" +
         (item.why ? '<p class="why"><b>Why</b> ' + esc(item.why) + "</p>" : "") +
-        '<span class="open">See how it works →</span></a>' + links(item.links, data.root) + "</li>";
+        links(item.links, data.root) +
+        '<a class="open" href="' + hashFor(ids.concat(item.id)) + '">See how it works →</a></article></li>';
     }).join("");
     view.innerHTML =
       '<section class="hero"><p class="eyebrow">What it is</p><h1>' + esc(level.name) + '</h1><p class="lede">' + esc(level.oneLine) + "</p></section>" +
