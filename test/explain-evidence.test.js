@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { entryFiles, evidenceHash, nodeEvidence, renderEvidence, resolveLinks, topEvidence } from "../src/explain-evidence.js";
 import { loadExplainSource } from "../src/explain-scope.js";
@@ -55,4 +58,71 @@ test("the evidence hash changes when the code it read changes", () => {
   const b = loadExplainSource(root);
   b.snapshot.files.set("src/shop/cli.py", `${b.snapshot.files.get("src/shop/cli.py")}\n# edited\n`);
   assert.notEqual(evidenceHash(topEvidence(b.snapshot, b.semantic, b.scope)), before);
+});
+
+function toolProject() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "smartypants-explain-tool-"));
+  const files = {
+    "smartypants.config.json": JSON.stringify({ flavor: "claude", include: ["src/svc"] }),
+    "pyproject.toml": "[project]\nname = \"svc\"\n",
+    "src/svc/__init__.py": "",
+    "src/svc/app.py": "class App:\n    def tool(self):\n        return lambda f: f\n\n\napp = App()\n",
+    "src/svc/server.py": [
+      "from svc.app import app",
+      "from svc.engine import engine",
+      "",
+      "INSTRUCTIONS = (",
+      "    \"Place an order with the place tool. Check status with lookup_status. \"",
+      "    \"Every order is final.\"",
+      ")",
+      "",
+      "",
+      "@app.tool()",
+      "def svc_place(item):",
+      "    return engine.place(item)",
+      "",
+      "",
+      "def lookup_status(order_id):",
+      "    return \"STATUS_MARKER\"",
+      "",
+      "",
+      "def order():",
+      "    return \"PLAIN_WORD_MARKER\"",
+      "",
+    ].join("\n"),
+    "src/svc/engine.py": [
+      "def charge(item):",
+      "    return \"CHARGE_MARKER\"",
+      "",
+      "",
+      "class Engine:",
+      "    def place(self, item):",
+      "        return charge(item)",
+      "",
+      "",
+      "engine = Engine()",
+      "",
+    ].join("\n"),
+  };
+  for (const [file, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+  }
+  return root;
+}
+
+test("prose that names a tool reaches its handler, the method it delegates to, and what that calls", () => {
+  const { snapshot, semantic } = loadExplainSource(toolProject());
+  const evidence = nodeEvidence(snapshot, semantic, [{ file: "src/svc/server.py", startLine: 4, endLine: 7 }]);
+  const byLabel = (re) => evidence.blocks.find((b) => re.test(b.label));
+  assert.equal(evidence.blocks[0].file, "src/svc/server.py");
+  const handler = byLabel(/registered handler for "place"/);
+  assert.deepEqual([handler.file, handler.startLine, handler.endLine, handler.symbol], ["src/svc/server.py", 10, 12, "svc_place"]);
+  const method = byLabel(/Engine\.place \(the \.place\(\) that handler svc_place delegates to\)/);
+  assert.deepEqual([method.file, method.startLine, method.endLine], ["src/svc/engine.py", 6, 7]);
+  assert.ok(byLabel(/named "lookup_status"/), "a code-like name resolves to its definition");
+  const text = renderEvidence(evidence);
+  assert.equal(text.includes("CHARGE_MARKER"), true, "one hop out of the delegated method");
+  assert.equal(text.includes("PLAIN_WORD_MARKER"), false, "a plain English word names no plain function");
+  assert.deepEqual(resolveLinks(evidence, [{ ref: method.ref, startLine: 0, endLine: 0 }]), [{ file: "src/svc/engine.py", startLine: 6, endLine: 7, symbol: "place" }]);
 });

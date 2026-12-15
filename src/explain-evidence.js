@@ -2,7 +2,9 @@
  * The code an explanation is written from, and the only places its links may point.
  *
  *   top level   entry-point files (console scripts, bins, __main__) + infrastructure
- *   any node    the spans the parent linked to, then one hop along the calls,
+ *   any node    the spans the parent linked to and the definitions their prose names
+ *               (a tool named in instructions -> its handler -> the method it delegates to),
+ *               then one hop along the calls,
  *               references and imports out of them (the semantic index's edges)
  *
  * Each block has a ref (R1, R2, ...) the model cites; resolveLinks turns those
@@ -109,7 +111,64 @@ export function topEvidence(snapshot, semantic, scope) {
   return { blocks: c.blocks };
 }
 
-/** Evidence for opening a node: the spans it links to, then what they call, reference and import. */
+const SOURCE_FILE = /\.(py|pyi|js|jsx|mjs|cjs|ts|tsx|mts|cts|go|rs|java|kt|kts|cs|rb|php|swift|scala)$/;
+const STRING_OR_COMMENT = /"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`|#[^\n]*|\/\/[^\n]*|\/\*[\s\S]*?\*\//g;
+const CODE_LIKE = /_|[a-z][A-Z]/;
+const MAX_NAMED = 3;
+
+/** The prose of a span: its strings and comments in a source file, all of it elsewhere. */
+function proseOf(file, text) {
+  return SOURCE_FILE.test(file) ? (text.match(STRING_OR_COMMENT) || []).join("\n") : text;
+}
+
+const isDefinition = (s) => (s.kind === "function" || s.kind === "class") && !s.name.startsWith("<");
+
+/** A registration decorator is a call on an object: `@mcp.tool()`, `@app.get("/x")`, `@cli.command()`; never `@property` or `@contextmanager`. */
+const REGISTRATION = /^\s*@[A-Za-z_][\w]*(?:\.[A-Za-z_]\w*)+\s*\(/;
+
+/**
+ * What the words in linked prose name, in order of mention:
+ *   a code-like name (snake_case, camelCase)  -> the module-level function or class of that name
+ *   any word                                  -> its registered handler: a module-level function
+ *                                                under a registration decorator, named `word` or `prefix_word`
+ *   a registered handler                      -> the `.word(...)` method it delegates to
+ * A word naming more than MAX_NAMED definitions names nothing.
+ */
+function namedInProse(snapshot, semantic, links, symbols) {
+  const defs = (semantic?.symbols || []).filter((s) => isDefinition(s) && snapshot.files.has(s.file) && !links.some((link) => overlaps(s, link)));
+  const topLevel = defs.filter((s) => symbols.get(s.parent)?.kind === "module");
+  const handlers = topLevel.filter((s) => s.kind === "function" && REGISTRATION.test(linesOf(snapshot, s.file)[s.startLine - 1] || ""));
+  const methods = defs.filter((s) => s.kind === "function" && symbols.get(s.parent)?.kind === "class");
+  const words = [];
+  for (const link of links) {
+    const text = linesOf(snapshot, link.file).slice(link.startLine - 1, link.endLine).join("\n");
+    for (const word of proseOf(link.file, text).match(/[A-Za-z_][A-Za-z0-9_]{2,}/g) || []) if (!words.some((w) => w.toLowerCase() === word.toLowerCase())) words.push(word);
+  }
+  const found = [];
+  const take = (s, why) => { if (!found.some((f) => f.symbol.id === s.id)) found.push({ symbol: s, why }); };
+  for (const word of words) {
+    const lower = word.toLowerCase();
+    const exact = CODE_LIKE.test(word) ? topLevel.filter((s) => s.name === word) : [];
+    if (exact.length && exact.length <= MAX_NAMED) for (const s of exact) take(s, `named "${word}" in linked text`);
+    const forWord = new RegExp(`^(?:[a-z0-9]+_)?${lower}$`);
+    const handled = handlers.filter((s) => forWord.test(s.name.toLowerCase()));
+    if (!handled.length || handled.length > MAX_NAMED) continue;
+    for (const handler of handled) {
+      take(handler, `registered handler for "${lower}" named in linked text`);
+      const body = linesOf(snapshot, handler.file).slice(handler.startLine - 1, handler.endLine).join("\n");
+      if (!new RegExp(`\\.${lower}\\s*\\(`).test(body)) continue;
+      const delegates = methods.filter((s) => s.name === lower);
+      if (delegates.length && delegates.length <= MAX_NAMED) for (const s of delegates) take(s, `the .${lower}() that handler ${handler.name} delegates to`);
+    }
+  }
+  return found;
+}
+
+/**
+ * Evidence for opening a node: the spans it links to, the definitions their prose
+ * names (so a step described by instructions still reaches the code behind them),
+ * then what all of those call, reference and import.
+ */
 export function nodeEvidence(snapshot, semantic, links) {
   if (!Array.isArray(links) || !links.length) throw new Error("a node needs at least one source link to open");
   const c = collector(snapshot);
@@ -117,13 +176,22 @@ export function nodeEvidence(snapshot, semantic, links) {
     addSpan(c, snapshot, semantic, link, link.symbol ? `linked ${link.symbol}` : `linked ${link.file}`, link.symbol || null);
   }
   const symbols = new Map((semantic?.symbols || []).map((s) => [s.id, s]));
-  const read = (semantic?.symbols || []).filter((s) => links.some((link) => overlaps(s, link))).map((s) => s.id);
+  const named = namedInProse(snapshot, semantic, links, symbols);
+  for (const { symbol, why } of named) {
+    const lines = linesOf(snapshot, symbol.file);
+    const text = numbered(lines, symbol.startLine, symbol.endLine);
+    const owner = symbols.get(symbol.parent);
+    const name = owner?.kind === "class" ? `${owner.name}.${symbol.name}` : symbol.name;
+    c.add({ file: symbol.file, startLine: symbol.startLine, endLine: symbol.endLine, symbol: symbol.name, label: `${symbol.kind} ${name} (${why})`, text: text.length <= FILE_CHARS ? text : head(lines, symbol.startLine, symbol.endLine) });
+  }
+  const seeds = [...links, ...named.map(({ symbol }) => symbol)];
+  const read = (semantic?.symbols || []).filter((s) => seeds.some((seed) => overlaps(s, seed))).map((s) => s.id);
   const readSet = new Set(read);
   const counts = new Map();
   for (const edge of semantic?.edges || []) {
     if (!FOLLOW.has(edge.kind) || !readSet.has(edge.source) || readSet.has(edge.target)) continue;
     const target = symbols.get(edge.target);
-    if (!target || !snapshot.files.has(target.file) || links.some((link) => within(target, link))) continue;
+    if (!target || !snapshot.files.has(target.file) || seeds.some((seed) => within(target, seed))) continue;
     const row = counts.get(target.id) || { target, kinds: new Set(), n: 0 };
     row.kinds.add(edge.kind);
     row.n += 1;
