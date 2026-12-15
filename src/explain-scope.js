@@ -8,7 +8,8 @@
  * are never sent to a model: they are neither source nor infrastructure.
  */
 import { lookupConfig } from "./config.js";
-import { isAux, isInfraFile, isManifest, isSourceFile, isTestFile, listProjectFiles } from "./scan.js";
+import { captureSnapshot } from "./replay.js";
+import { isAux, isInfraFile, isManifest, isSourceFile, isTestFile, listProjectFiles, scanProject } from "./scan.js";
 
 /** Directory names that hold tooling around the system, not the system. */
 const TOOLING_SEGMENT = /^(?:scripts?|tools?|tooling|bench|benchmarks?|benches|eval|evals|hack|devtools?)$/i;
@@ -41,4 +42,17 @@ export function explainScope(root, files = listProjectFiles(root)) {
 /** May this file's content reach a model or a link? */
 export function inExplainScope(scope, file) {
   return scope.source.includes(file) || scope.infra.includes(file);
+}
+
+/**
+ * The project as the explainer sees it: a snapshot of exactly the source and
+ * infrastructure files (the only text a prompt can contain), and the semantic
+ * index over them, with manifests added so console scripts and bins resolve.
+ */
+export function loadExplainSource(root) {
+  const scope = explainScope(root);
+  if (!scope.source.length) throw new Error(`no source files in the explainer's scope under ${root} (include: ${JSON.stringify(scope.include)})`);
+  const snapshot = captureSnapshot(root, [...scope.source, ...scope.infra]);
+  const semantic = scanProject(root, { files: [...scope.source, ...scope.infra, ...scope.manifests] }).semantic;
+  return { scope, snapshot, semantic };
 }
