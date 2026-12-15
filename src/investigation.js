@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { recordInvocation, stableJSON } from "./replay.js";
 import { reconcileCatchup } from "./reconciliation.js";
+import { TIER_DESCRIPTION } from "./schema.js";
 
 const MAX_ROWS = 40;
 const MAX_LINES = 120;
@@ -130,10 +131,14 @@ function page(rows, input) {
   }
   return { rows: picked, total: rows.length, offset, truncated: offset + picked.length < rows.length, nextOffset: offset + picked.length };
 }
-function filterRelationships(records, input) {
+/** files matches a relationship whose span, or whose subject or object symbol, is in one of them:
+ * a call into a module has its span at the caller. */
+function filterRelationships(records, input, semantic) {
   const query = lower(input.query);
   const files = new Set(array(input.files));
-  return records.filter((record) => (!query || lower(stringify(record)).includes(query)) && (!input.kind || input.kind === record.kind) && (!input.unit || input.unit === record.unit) && (!input.subject || input.subject === record.subject) && (!input.object || input.object === record.object) && (!files.size || record.evidence.some((span) => files.has(span.file))));
+  const symbolFile = files.size ? new Map(array(semantic?.symbols).map((symbol) => [symbol.id, symbol.file])) : null;
+  const touches = (record) => record.evidence.some((span) => files.has(span.file)) || [record.subject, record.object].some((key) => files.has(symbolFile.get(key)));
+  return records.filter((record) => (!query || lower(stringify(record)).includes(query)) && (!input.kind || input.kind === record.kind) && (!input.unit || input.unit === record.unit) && (!input.subject || input.subject === record.subject) && (!input.object || input.object === record.object) && (!files.size || touches(record)));
 }
 function readSpan(snapshot, input) {
   const lines = linesFor(snapshot, input.file);
@@ -214,9 +219,9 @@ export function executeInvestigationTool(snapshot, semantic, tool, input = {}) {
       if (!array(semantic?.symbols).some((symbol) => symbol.id === input.symbol)) throw new Error("callers requires an exact indexed symbol ID");
       return page(records.filter((record) => record.object === input.symbol), input);
     }
-    if (tool === "relationships") return page(filterRelationships(records, input), input);
-    if (tool === "registrations") return page(filterRelationships(records.filter((record) => record.category === "entry" || /register|route|mount|subscribe|handler|endpoint|dispatch/i.test(record.kind)), input), input);
-    if (tool === "config") return page(filterRelationships(records.filter((record) => /config|env|deploy|infra|manifest|network|database|storage|queue|topic|bind|dependency/i.test(record.kind)), input), input);
+    if (tool === "relationships") return page(filterRelationships(records, input, semantic), input);
+    if (tool === "registrations") return page(filterRelationships(records.filter((record) => record.category === "entry" || /register|route|mount|subscribe|handler|endpoint|dispatch/i.test(record.kind)), input, semantic), input);
+    if (tool === "config") return page(filterRelationships(records.filter((record) => /config|env|deploy|infra|manifest|network|database|storage|queue|topic|bind|dependency/i.test(record.kind)), input, semantic), input);
     throw new Error(`unknown investigation tool: ${tool}`);
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error), rows: [] };
@@ -237,7 +242,8 @@ const VERIFY_INSTRUCTIONS = [
   "For each flow verify both named endpoints and the exact action in that direction. An import, topic name, dependency, environment setting, comment, test, example or inactive definition cannot prove a runtime transfer.",
   "For a flag, correction or removal return contradicted only for explicit conflicting behavior in the same scope as a supplied previous fact or user requirement. Positive evidence of a second behavior does not prove the first was removed.",
   "Use unresolved for partial support, missing context, alternatives, unexplained constants or unverified rationale. For each verdict give a short reason tied to a specific operand or span.",
-  "read holds the exact source the proposer was shown for a unit or section description; judge that description against read and the relationships together. A why that says the evidence does not state the reason is an explicit unknown.",
+  "read holds the exact source the proposer was shown for a unit or section description; judge that description against read and the relationships together. A why of 'Not shown in the code.' is an explicit unknown, as is an empty zone. related.scope is the section's own files: a source section lies inside its unit by construction, so runs 'inside <the unit>' is established for it.",
+  `tier means this layer, exactly as the proposer was told; judge it by what the code does, not by the word: ${TIER_DESCRIPTION}`,
   "A relationship of kind describes is a section note that already passed this audit against its own source; its summary (name, what, why, runs, tier, zone) is established. A calls relationship from a note is an established call of that section. A part whose assertions restate or summarize the notes it cites is supported; one asserting more than its notes and spans show is not.",
 ].join("\n");
 
@@ -312,7 +318,9 @@ function proposalChecks(snapshot, semantic, input) {
   const items = proposalItems(input);
   const unique = uniqueById(items);
   return items.map((item) => {
-    const claim = proposed.get(item.id);
+    // A part or flow whose own id already carries its prefix ("flow:a-b") is claimed by that id.
+    const own = /^(?:node|flow):/.test(item.id) && typeof item.value?.id === "string" && item.value.id.startsWith(item.id.split(":")[0] + ":") ? item.value.id : null;
+    const claim = proposed.get(item.id) || (own && !unique.has(own) ? proposed.get(own) : undefined);
     const expected = item.negative ? "contradicted" : "supported";
     const cited = [...new Set(array(claim?.evidenceIds))].map((id) => records.get(id));
     const anchor = cited.find((r) => r && r.subject === claim.subject && r.kind === claim.relation && r.object === claim.object);
@@ -349,7 +357,9 @@ function proofInput(snapshot, check) {
 export function validateInvestigation(snapshot, semantic, input) {
   const p = input.parsed || {};
   const verdicts = uniqueById(array(input.verdicts));
-  const claims = proposalChecks(snapshot, semantic, input).map(({ item, claim, expected, eligible, cited }) => {
+  const checks = proposalChecks(snapshot, semantic, input);
+  const consumed = new Set(checks.map((check) => check.claim?.id).filter(Boolean));
+  const claims = checks.map(({ item, claim, expected, eligible, cited }) => {
     const verdict = verdicts.get(item.id);
     const accepted = Boolean(eligible && verdict?.status === expected && typeof verdict.reason === "string" && verdict.reason.trim());
     const references = accepted ? cited.flatMap((r) => r.evidence) : [];
@@ -360,7 +370,7 @@ export function validateInvestigation(snapshot, semantic, input) {
   });
   const judged = uniqueById(claims);
   for (const claim of array(p.claims)) {
-    if (!judged.has(claim.id)) claims.push({ id: claim.id, status: "unresolved", value: null, evidence: [], reason: string(claim.explanation) || "No verifiable proposal" });
+    if (!judged.has(claim.id) && !consumed.has(claim.id)) claims.push({ id: claim.id, status: "unresolved", value: null, evidence: [], reason: string(claim.explanation) || "No verifiable proposal" });
   }
   const ok = (id, status = "supported") => judged.get(id)?.status === status;
   const next = structuredClone(p);

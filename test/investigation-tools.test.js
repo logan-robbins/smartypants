@@ -112,3 +112,12 @@ test("a section reader proves only from its own section", () => {
   assert.equal(describe(["settings.js"], "call-setting"), "supported", "a call into the section's own symbol counts");
   assert.equal(describe(undefined, "read-config"), "supported", "a whole unit reads all of its evidence");
 });
+
+test("a flow whose own id carries the flow: prefix is claimed by that id", () => {
+  const r = investigationRelationships(snapshot, semantic).find((x) => x.id === "call-setting");
+  const flow = { id: "flow:main-settings", fromId: "main", toId: "settings", label: "reads setting", kind: "control" };
+  const parsed = { isDesign: true, nodes: [], connections: [flow], removeNodeIds: [], removeConnectionIds: [], corrections: [], intent: [],
+    claims: [{ id: "flow:main-settings", status: "supported", subject: r.subject, relation: r.kind, object: r.object, evidenceIds: [r.id], explanation: "call" }] };
+  const out = validateInvestigation(snapshot, semantic, { parsed, verdicts: [{ id: "flow:flow:main-settings", status: "supported", reason: "main calls readSetting" }], mode: "design" });
+  assert.deepEqual(out.claims.map((c) => [c.id, c.status]), [["flow:flow:main-settings", "supported"]]);
+});

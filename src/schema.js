@@ -1,3 +1,6 @@
+/** One definition of each tier, read by the proposer and the verifier alike. */
+export const TIER_DESCRIPTION = "Architectural layer, used to place the box top to bottom: client (users, apps), edge (CDN, DNS, WAF, load balancer, ingress, API gateway), frontend (web UI, SSR), api (public API, BFF), service (domain logic), worker (async consumers, jobs), messaging (queues, streams), cache, database, storage (object, blob, files, warehouse), external (third-party systems), platform (auth, config, observability).";
+
 export const DESIGN_SCHEMA = {
   type: "object",
   additionalProperties: false,
@@ -24,7 +27,7 @@ export const DESIGN_SCHEMA = {
           tier: {
             type: "string",
             enum: ["client", "edge", "frontend", "api", "service", "worker", "messaging", "cache", "database", "storage", "external", "platform"],
-            description: "Architectural layer, used to place the box top to bottom: client (users, apps), edge (CDN, DNS, WAF, load balancer, ingress, API gateway), frontend (web UI, SSR), api (public API, BFF), service (domain logic), worker (async consumers, jobs), messaging (queues, streams), cache, database, storage (object, blob, files, warehouse), external (third-party systems), platform (auth, config, observability).",
+            description: TIER_DESCRIPTION,
           },
           zone: {
             type: "string",
