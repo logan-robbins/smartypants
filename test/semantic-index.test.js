@@ -325,3 +325,20 @@ test("Python import does not execute another module's guarded CLI body", (t) => 
     ),
   );
 });
+
+test("a decorated Python method is indexed under its class, with its calls", (t) => {
+  const root = project(t, {
+    "pyproject.toml": `[project]\nname = "demo"\ndependencies = []\n`,
+    "app.py":
+      "def metered(f):\n    return f\n\ndef extract(text):\n    return text.split()\n\nclass Memory:\n    def plain(self):\n        return 1\n\n    @metered\n    async def ingest(self, text):\n        return extract(text)\n\n    @staticmethod\n    def helper():\n        return 2\n",
+  });
+  const { symbols, edges } = scanProject(root).semantic;
+  const memory = symbols.find((s) => s.name === "Memory");
+  const ingest = symbols.find((s) => s.name === "ingest");
+  assert.ok(ingest, "the decorated async method is a symbol");
+  assert.equal(ingest.parent, memory.id);
+  assert.deepEqual([ingest.startLine, ingest.endLine], [11, 13], "its span starts at the decorator");
+  assert.ok(symbols.some((s) => s.name === "helper" && s.parent === memory.id));
+  const extract = symbols.find((s) => s.name === "extract");
+  assert.ok(edges.some((e) => e.kind === "call" && e.source === ingest.id && e.target === extract.id), "its body's calls are edges");
+});

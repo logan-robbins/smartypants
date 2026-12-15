@@ -138,6 +138,16 @@ export function listFiles(root, max = MAX_LIST) {
   return include ? enumerate(root, max).filter((file) => inScope(file, include)) : enumerate(root, max);
 }
 
+/** Every scannable file in the project, ignoring `include`: infrastructure often sits outside the source paths. */
+export function listProjectFiles(root, max = MAX_LIST) {
+  return enumerate(root, max);
+}
+
+/** A file in one of the source languages the scan recognizes. */
+export function isSourceFile(file) {
+  return SOURCE_EXT.test(file);
+}
+
 function enumerate(root, max) {
   const cached = run(root, ["ls-files", "-z", "--cached", "--stage"]);
   if (cached != null) {

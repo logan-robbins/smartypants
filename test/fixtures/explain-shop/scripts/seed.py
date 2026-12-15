@@ -1,0 +1,5 @@
+SCRIPT_MARKER = "SCRIPT_MARKER"
+
+
+def seed():
+    return SCRIPT_MARKER
