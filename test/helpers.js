@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export function tempProject(config) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "smartypants-"));
@@ -24,3 +25,10 @@ process.env.SMARTYPANTS_DECIDER ??= "heuristic";
 process.env.META_BASE_URL ??= "http://127.0.0.1:9";
 // Nor may the host's Claude Code sign-in: the claude flavor finds no CLI and fails fast.
 process.env.SMARTYPANTS_CLAUDE_BIN ??= path.join(os.tmpdir(), "smartypants-no-claude-cli");
+
+/** A copy of the explain-shop fixture: a CLI entry, the modules behind it, infra, and auxiliary files with markers. */
+export function shopProject() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "smartypants-explain-"));
+  fs.cpSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "explain-shop"), root, { recursive: true });
+  return root;
+}
