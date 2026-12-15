@@ -9,7 +9,7 @@ import { lookupConfig } from "./config.js";
 import { DESIGN_DIR } from "./model.js";
 import { renderIntent } from "./intent.js";
 import { editFeatures } from "./salience.js";
-import { boundaries, isInfraFile, isManifest, isTestFile, renderScan, scanProject } from "./scan.js";
+import { boundaries, inScope, isInfraFile, isManifest, isTestFile, renderScan, scanProject } from "./scan.js";
 import { captureSnapshot, createTrace, finishTrace, materializeSnapshot, mayReadSource, recordInvocation } from "./replay.js";
 import { EDIT_VERDICTS, REVIEW_CONFIDENCE, reviewQuestion } from "./triage.js";
 import { runInvestigation } from "./investigation.js";
@@ -87,13 +87,14 @@ export function turnChanges(root) {
   if (dirty == null) return { git: false, files: [], head: null };
   const head = (git(root, ["rev-parse", "HEAD"]) || "").trim() || null;
   const state = loadTurnState(root);
+  const include = lookupConfig(root)?.include || null;
   const committed = changedBetween(root, state.head, head);
   const stagedOrDirty = new Set(dirty);
   const candidates = new Set([...dirty, ...committed, ...Object.keys(state.files || {}), ...Object.keys(state.pending || {})]);
   const files = [];
   const hashes = {};
   for (const file of [...candidates].sort()) {
-    if (file.startsWith(`${DESIGN_DIR}/`) || file === "smartypants.config.json") continue;
+    if (file.startsWith(`${DESIGN_DIR}/`) || file === "smartypants.config.json" || !inScope(file, include)) continue;
     const hash = hashFile(root, file);
     hashes[file] = hash;
     if (!state.pending?.[file] && state.files?.[file] === hash) continue;

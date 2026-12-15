@@ -13,7 +13,7 @@ import { normalizePayload } from "../src/normalize.js";
 import { handleHook } from "../src/pipeline.js";
 import { captureSnapshot } from "../src/replay.js";
 import { investigationRelationships } from "../src/investigation.js";
-import { boundaries, isInfraFile, renderScan, scanProject } from "../src/scan.js";
+import { boundaries, inScope, isInfraFile, listFiles, renderScan, scanProject } from "../src/scan.js";
 import { buildScene } from "../src/scene.js";
 import { reviewTurn, turnChanges, recordReviewed, fileDiff, reviewContext, persistTurnReview, replayTurnStep } from "../src/turnend.js";
 import { tempProject } from "./helpers.js";
@@ -375,3 +375,43 @@ test("a part with no parent joins the only system; with two systems it is not gu
   const two = applyDesign(emptyDesign("component"), { isDesign: true, nodes: [sys("a", "Alpha"), sys("b", "Beta"), part("x", "Loose", "")] }, "component").design;
   assert.equal(two.nodes.some((n) => n.name === "Loose"), false);
 });
+
+test("include bounds the files, units, turn-end changes, and edits Smartypants reads", async () => {
+  const root = gitRepo(shop);
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "shop", private: true }));
+  execFileSync("git", ["add", "package.json"], { cwd: root, stdio: "ignore" });
+  execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "root manifest"], { cwd: root, stdio: "ignore" });
+  fs.writeFileSync(path.join(root, "smartypants.config.json"), JSON.stringify({ flavor: "meta", review: "edit", include: ["./services/api/"] }));
+  assert.deepEqual(listFiles(root), ["package.json", "services/api/package.json", "services/api/schema.sql", "services/api/src/server.js"]);
+  const scan = scanProject(root);
+  assert.deepEqual(scan.units.filter((unit) => unit.files > 0).map((unit) => unit.path), ["services/api"]);
+  assert.equal(scan.infra.compose.length + scan.infra.k8s.length + scan.infra.helm.length + scan.infra.terraform.length, 0);
+  assert.deepEqual([...captureSnapshot(root).files.keys()].sort(), ["package.json", "services/api/package.json", "services/api/schema.sql", "services/api/src/server.js"]);
+
+  fs.writeFileSync(path.join(root, "web/app/page.tsx"), "export default () => null;\n");
+  fs.appendFileSync(path.join(root, "services/api/src/server.js"), "\n// touched\n");
+  assert.deepEqual(turnChanges(root).files.map((change) => change.path), ["services/api/src/server.js"]);
+
+  const outside = await quietValue(() => handleHook({ cwd: root, timeoutMs: 800, event: { type: "edit", path: "web/app/page.tsx" } }));
+  assert.equal(outside.value.inert, true);
+  const inside = await quietValue(() => handleHook({ cwd: root, timeoutMs: 800, event: { type: "edit", path: "services/api/src/server.js" } }));
+  assert.equal(inside.value.inert, false);
+});
+
+test("inScope keeps included paths and the manifests of the packages that contain them", () => {
+  const include = ["src/app"];
+  assert.equal(inScope("src/app/main.py", include), true);
+  assert.equal(inScope("src/app", include), true);
+  assert.equal(inScope("src/application.py", include), false);
+  assert.equal(inScope("pyproject.toml", include), true);
+  assert.equal(inScope("src/package.json", include), true);
+  assert.equal(inScope("ui/package.json", include), false);
+  assert.equal(inScope("Dockerfile", include), false);
+  assert.equal(inScope("ui/anything.ts", null), true);
+});
+
+async function quietValue(fn) {
+  let value;
+  await quiet(async () => { value = await fn(); });
+  return { value };
+}

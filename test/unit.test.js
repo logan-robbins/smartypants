@@ -156,6 +156,16 @@ test("an unsupported reasoning effort leaves Smartypants inert", () => {
   assert.equal(found.reason, "invalid-reasoning-effort");
 });
 
+test("include is normalized, and an empty, absolute, or escaping include leaves Smartypants inert", () => {
+  assert.deepEqual(readConfig(tempProject({ flavor: "meta", include: ["./src/app/", "lib", "src/app"] })).config.include, ["lib", "src/app"]);
+  assert.equal(readConfig(tempProject({ flavor: "meta" })).config.include, null);
+  for (const include of [[], "src", ["/etc"], ["../other"], ["src/../x"], [""], [3]]) {
+    const found = readConfig(tempProject({ flavor: "meta", include }));
+    assert.equal(found.config, null, JSON.stringify(include));
+    assert.equal(found.reason, "invalid-include");
+  }
+});
+
 test("an invalid flavor invokes none and does not fall through", async () => {
   const root = tempProject({ flavor: "gpt" });
   const found = readConfig(root);

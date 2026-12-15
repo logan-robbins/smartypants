@@ -177,6 +177,7 @@ Plugin commands mirror these: `/smartypants`, `/smartypants:deeper`, `:catchup`,
 | `background` | hooks return immediately; a project worker does the work |
 | `seed` | existing codebase: catch up from code |
 | `autoDeepen` | expand a box on its own when detail piles up (default 3; `false` to disable) |
+| `include` | repository-relative paths to read, e.g. `["src/app"]`; catch-up, review, edits and investigations ignore everything else (manifests of the packages that contain them stay in). Unset = the whole project |
 | `envFile` | dotenv path for keys |
 | `watch` | diagram another Claude Code / Codex instance ([docs/WATCH.md](docs/WATCH.md)) |
 
