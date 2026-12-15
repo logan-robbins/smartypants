@@ -62,9 +62,17 @@ export const INVESTIGATION_INSTRUCTIONS = [
   "The id identifies the output being judged: node:<id>, flow:<id>, note:<node-id>:<zero-based index>, intent:<index>, correction:<index>, removeNode:<id>, removeFlow:<id>; drift uses flag:<zero-based-index> with contradicted status for an observed change conflicting with recorded intent; unit reader: unit, exposes:<index>, calls:<index>, intent:<index>. Return claimed outcomes supported, contradicted, or unresolved; unresolved proposals stay in the report, not durable design/intent. Leave uncertain items out and report unresolved claims. Do not interpret bounded search, missing evidence, unsupported languages, or unread units as evidence that something was removed. When enough evidence has been gathered, return toolCalls: [].",
 ].join("\n");
 
+/** Per-snapshot caches: a captured snapshot and its semantic index never change. */
+const LINES = new WeakMap();
+const RELATIONSHIPS = new WeakMap();
+
 function linesFor(snapshot, file) {
   if (typeof file !== "string" || !snapshot?.files?.has(file)) throw new Error(`file is not in the captured snapshot: ${file}`);
-  return snapshot.files.get(file).split("\n");
+  let byFile = LINES.get(snapshot);
+  if (!byFile) LINES.set(snapshot, byFile = new Map());
+  let lines = byFile.get(file);
+  if (!lines) byFile.set(file, lines = Object.freeze(snapshot.files.get(file).split("\n")));
+  return lines;
 }
 function checkedSpan(snapshot, span) {
   if (!span || !snapshot.files.has(span.file) || !Number.isInteger(span.startLine) || !Number.isInteger(span.endLine)) return null;
@@ -76,8 +84,21 @@ function spanText(snapshot, span) {
   return linesFor(snapshot, span.file).slice(span.startLine - 1, span.endLine).join("\n");
 }
 
-/** Canonical triples derived only from the source index; never from a model. */
+/**
+ * Canonical triples derived only from the source index; never from a model.
+ * Derived once per (snapshot, semantic) pair: every tool call in an
+ * investigation reads the same frozen list.
+ */
 export function investigationRelationships(snapshot, semantic) {
+  if (!snapshot || typeof snapshot !== "object" || !semantic || typeof semantic !== "object") return deriveRelationships(snapshot, semantic);
+  let bySemantic = RELATIONSHIPS.get(snapshot);
+  if (!bySemantic) RELATIONSHIPS.set(snapshot, bySemantic = new WeakMap());
+  let records = bySemantic.get(semantic);
+  if (!records) bySemantic.set(semantic, records = Object.freeze(deriveRelationships(snapshot, semantic).map((record) => Object.freeze(record))));
+  return records;
+}
+
+function deriveRelationships(snapshot, semantic) {
   const symbols = new Map(array(semantic?.symbols).map((symbol) => [symbol.id, symbol]));
   const out = [];
   const add = (id, kind, subject, object, spans, unit, data, configured = false) => {
