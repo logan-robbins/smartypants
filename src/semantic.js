@@ -576,9 +576,12 @@ export function buildSemanticIndex(
           addEdge(mod, s, "class-definition");
         if (kind === "class") {
           const body = child(node, "body");
-          for (const c of children(body))
+          for (const c of children(body)) {
             if (callable.test(c.type) || classType.test(c.type))
               register(c, s, false);
+            else if (c.type === "decorated_definition")
+              register(c, s, false);
+          }
         }
         return;
       }
