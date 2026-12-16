@@ -115,6 +115,18 @@ for (const [what, change, error] of bad) {
   });
 }
 
+test("a new arrow beside an existing one adds to its label; an update by id replaces it", async () => {
+  const root = project();
+  const design = loadDesign(root);
+  saveDesign(root, { ...design, connections: [...design.connections, { id: "ab", fromId: "a", toId: "b", kind: "data", label: "health checks" }] });
+  const { design: merged, record } = await runRemove({ root, nodeId: "x", call: fake(answer()).call });
+  assert.deepEqual(merged.connections.filter((c) => c.fromId === "a" && c.toId === "b").map((c) => [c.id, c.label]), [["ab", "health checks and requests to serve and trace"]]);
+  assert.deepEqual(restoreLastRemoval({ root }).design.connections.find((c) => c.id === "ab").label, "health checks", "undo puts the old label back");
+  assert.ok(record.after.connectionIds.includes("ab"));
+  const { design: replaced } = await runRemove({ root, nodeId: "x", call: fake(answer({ connections: [{ id: "ab", fromId: "a", toId: "b", kind: "data", label: "requests and health checks" }] })).call });
+  assert.equal(replaced.connections.find((c) => c.id === "ab").label, "requests and health checks");
+});
+
 test("a component folds into its parent or another component, never into a module it talks to", async () => {
   const root = project();
   const design = loadDesign(root);
