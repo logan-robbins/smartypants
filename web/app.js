@@ -815,6 +815,8 @@
           return response.text();
         })
         .then(function (text) {
+          // A failed poll shows the empty message; an unchanged reply must clear it again.
+          empty.hidden = scene.nodes.length > 0;
           if (drag || saving || text === lastPayload) return;
           lastPayload = text;
           intentCache = null;

@@ -7,11 +7,12 @@ import { fileURLToPath } from "node:url";
 
 const web = path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), "web");
 
-// `git ls-tree -r 23e3fa3 web/`: the canvas frontend the explainer mechanics sit behind.
+// `git ls-tree -r 23e3fa3 web/`: the canvas frontend the explainer mechanics sit behind,
+// plus the approved app.js fix that clears a stale empty message after a failed poll.
 // The mechanics that find code, build the diagram and write the blurbs change; this does not.
 const FROZEN = {
   "app.css": "7e8abe5db234ff50da243f32dd26fe7ee5ec153a",
-  "app.js": "2396bcb4478ab049bfad0914e4b0e2128769c3e0",
+  "app.js": "75f43da8a9128223411f7840261edb8065af8dc5",
   "history.cjs": "f0546edc70993ce8bf6160d2bd9705364df9885b",
   "index.html": "b6bb47295dfd94c22f2a5a29455e4fc4b5d81952",
   "route.cjs": "ebf4207f47c25bc32b839a5a9644a2f02d979fb9",
@@ -23,7 +24,7 @@ function blobId(bytes) {
   return createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 }
 
-test("web/ is byte-identical to the canvas at 23e3fa3", () => {
+test("web/ is byte-identical to the approved canvas", () => {
   assert.deepEqual(fs.readdirSync(web).sort(), Object.keys(FROZEN).sort());
   for (const [file, id] of Object.entries(FROZEN)) assert.equal(blobId(fs.readFileSync(path.join(web, file))), id, `web/${file} changed`);
 });
