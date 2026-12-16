@@ -18,7 +18,7 @@ import { investigationRelationships } from "../src/investigation.js";
 import { scanProject } from "../src/scan.js";
 import { replayInvestigation } from "../src/replay-command.js";
 import { loadIntent } from "../src/intent.js";
-import { tempProject } from "./helpers.js";
+import { fakeExplainClaude, shopProject, tempProject } from "./helpers.js";
 
 /**
  * A stand-in for the Claude Code CLI. It records its argv, stdin, and env,
@@ -260,57 +260,55 @@ test("native tools are never enabled in Claude, including read-only ones", () =>
   assert.equal(claudeArgs({ schema: {}, systemFile: "s" })[claudeArgs({ schema: {}, systemFile: "s" }).indexOf("--tools") + 1], "");
 });
 
-test("a deeper request with code evidence asks for code-grounded parts and corrections", () => {
+test("a deeper request on a design with no code asks for the standard expansion", () => {
   const design = { version: 1, floor: "component", nodes: [{ id: "api", name: "API Service", kind: "component", parentId: "sys", what: "Serves", why: "Needed" }], connections: [] };
-  const withCode = claudeFlavor.buildRequest({ event: { type: "deeper", text: "go deeper on credentials" }, design, floor: "module", target: design.nodes[0], code: "--- api/vault/credentials.py\n4: class CredentialStore:" });
-  assert.equal(withCode.code, true);
-  assert.ok(withCode.schema.required.includes("corrections"));
-  assert.match(withCode.instructions, /The answer is in its code/);
-  assert.match(withCode.prompt, /<code_evidence>\n--- api\/vault\/credentials\.py/);
-  const without = claudeFlavor.buildRequest({ event: { type: "deeper", text: "go deeper" }, design, floor: "module", target: design.nodes[0] });
-  assert.equal(without.code, false);
-  assert.equal(without.schema.required.includes("corrections"), false);
-  assert.match(without.instructions, /standard design an experienced engineer/);
+  const request = claudeFlavor.buildRequest({ event: { type: "deeper", text: "go deeper" }, design, floor: "module", target: design.nodes[0] });
+  assert.equal(request.code, false);
+  assert.equal("corrections" in request.schema.properties, false);
+  assert.match(request.instructions, /standard design an experienced engineer/);
+  assert.doesNotMatch(request.prompt, /<code_evidence>/);
 });
 
-test("going deeper reads reachable dirty and untracked code, verifies corrections, and reports the evidence", async () => {
-  const root = codeProject();
-  const file = "api/vault/key_reader.py";
-  fs.writeFileSync(path.join(root, file), 'import os\ndef resolve_key():\n    return os.environ["SALT_KEY"]\nif __name__ == "__main__":\n    resolve_key()\n');
-  const snapshot = captureSnapshot(root);
-  const semantic = scanProject(root, { files: [...snapshot.files.keys()] }).semantic;
-  const record = investigationRelationships(snapshot, semantic).find((r) => r.kind === "env" && r.object === "SALT_KEY" && r.evidence.some((s) => s.file === file));
-  assert.ok(record);
-  saveDesign(root, markSeeded({ version: 1, floor: "component", level: "component", nodes: [
-    { id: "sys", name: "Demo", kind: "system", parentId: null, what: "Demo app", why: "Example", flags: [] },
-    { id: "api", name: "API Service", kind: "component", parentId: "sys", what: "Credential key is hardcoded", why: "Use a key", flags: [] },
-  ], connections: [], unmappedFlags: [] }).design);
-  const claim = (id, status = "supported") => ({ id, status, subject: record.subject, relation: record.kind, object: record.object, evidenceIds: [record.id], explanation: "The reachable function reads SALT_KEY from the environment" });
-  const respond = {
-    isDesign: true,
-    nodes: [{ id: "store", name: "Credential Key Reader", blurb: "Reads configured key", tier: "service", zone: "", kind: "module", grain: "module", parentId: "api", shape: "service", what: "Reads credential key from SALT_KEY", why: "The key is set in the environment instead of hardcoded", notes: [`Key comes from SALT_KEY (${file}:3)`] }],
-    connections: [], removeNodeIds: [], removeConnectionIds: [], intent: [], toolCalls: [],
-    corrections: [`The credential key comes from the environment, not a hardcoded value (${file}:3)`],
-    claims: [claim("node:store"), claim("note:store:0"), claim("correction:0", "contradicted")],
-  };
-  const fake = fakeClaude({ respond });
+test("going deeper on a part drawn from code reads its linked code plus one hop in one call, and reuses it on unchanged code", async () => {
+  const root = shopProject();
+  const fake = fakeExplainClaude();
   const previous = process.env.SMARTYPANTS_CLAUDE_BIN;
   process.env.SMARTYPANTS_CLAUDE_BIN = fake.bin;
   const original = console.error;
   console.error = () => {};
   try {
-    const result = await handleHook({ cwd: root, event: { type: "deeper", target: "how the credential key is managed" }, timeoutMs: 20000 });
-    assert.equal(result.error, null);
-    assert.deepEqual(result.corrections, respond.corrections);
-    assert.ok(result.codeFiles.includes(file));
-    const calls = fake.calls();
-    assert.ok(calls.every((call) => call.args[call.args.indexOf("--tools") + 1] === ""));
-    assert.match(calls[0].input, /<shared_tool_results>/);
-    assert.match(calls[0].input, /<code_evidence>/);
-    const report = JSON.parse(fs.readFileSync(path.join(root, ".smartypants", "deeper.json"), "utf8"));
-    assert.deepEqual(report.corrections, respond.corrections);
-    assert.equal(loadDesign(root).nodes.find((n) => n.id === "store").notes[0], respond.nodes[0].notes[0]);
-    assert.equal((await replayInvestigation(root, report.investigation)).verified, true);
+    const caught = await handleHook({ cwd: root, event: { type: "catchup" }, timeoutMs: 20000 });
+    assert.equal(caught.error, null);
+    assert.equal(fake.calls().length, 1);
+    assert.deepEqual(loadDesign(root).nodes.find((n) => n.id === "orders").notes, ["src/shop/cli.py:12-14"]);
+
+    const opened = await handleHook({ cwd: root, event: { type: "deeper", target: "orders" }, timeoutMs: 20000 });
+    assert.equal(opened.error, null);
+    assert.equal(opened.designChanged, true);
+    assert.equal(opened.request.kind, "deepen");
+    assert.equal(opened.request.usage.cost, 0.004);
+    assert.equal(fake.calls().length, 2);
+    const prompt = fake.calls()[1].input;
+    assert.match(prompt, /ORDER_ENGINE_MARKER/, "one hop from cli.py:12-14 reaches place_order");
+    assert.doesNotMatch(prompt, /PAYMENT_MARKER/, "two hops are not read");
+    let design = loadDesign(root);
+    const children = design.nodes.filter((n) => n.parentId === "orders");
+    assert.deepEqual(children.map((n) => [n.id, n.kind, n.notes]), [["orders-check", "module", ["src/shop/orders.py:9-17"]], ["orders-ledger", "module", ["src/shop/orders.py:9-17"]]]);
+    assert.deepEqual(design.connections.filter((c) => c.fromId === "orders-check").map((c) => [c.toId, c.label]), [["orders-ledger", "record the order"]]);
+    assert.ok(opened.codeFiles.includes("src/shop/orders.py"));
+
+    const again = await handleHook({ cwd: root, event: { type: "deeper", target: "orders" }, timeoutMs: 20000 });
+    assert.deepEqual([again.error, again.designChanged, again.cached, again.adapterInvoked], [null, false, true, false]);
+    assert.equal(fake.calls().length, 2, "unchanged code reuses the parts");
+
+    const detail = await handleHook({ cwd: root, event: { type: "deeper", target: "orders-check" }, timeoutMs: 20000 });
+    assert.equal(detail.error, null);
+    assert.match(fake.calls()[2].input, /PAYMENT_MARKER/, "a module's one hop reaches charge");
+    design = loadDesign(root);
+    assert.deepEqual(design.nodes.find((n) => n.id === "orders-check").notes, ["src/shop/orders.py:9-17", "Charges the card before the order is recorded (src/shop/payments.py:7-10)"]);
+    const stats = loadStats(root);
+    assert.equal(stats.recent.filter((t) => t.kind === "deepen").length, 3);
+    assert.equal(stats.calls.builder, 3, "catch-up + two first opens; the reused open is free");
   } finally {
     console.error = original;
     if (previous === undefined) delete process.env.SMARTYPANTS_CLAUDE_BIN;
@@ -318,23 +316,28 @@ test("going deeper reads reachable dirty and untracked code, verifies correction
   }
 });
 
-test("deepening a tiny existing project with no search hit abstains instead of inventing greenfield architecture", async () => {
+test("going deeper on existing code refuses a part with no code links, or no matching part, and calls nothing", async () => {
   const root = tempProject({ flavor: "claude", depth: "module", seed: false });
   fs.writeFileSync(path.join(root, "index.js"), "console.log('ready');\n");
-  const respond = { isDesign: true, nodes: [{ id: "invented", name: "Quantum Storage", kind: "system", grain: "system", parentId: "", what: "Invented", why: "Unsupported", notes: [] }], connections: [], removeNodeIds: [], removeConnectionIds: [], intent: [], corrections: [], toolCalls: [], claims: [] };
-  const fake = fakeClaude({ respond });
+  saveDesign(root, { version: 1, floor: "component", level: "component", nodes: [
+    { id: "sys", name: "Demo", kind: "system", parentId: null, what: "Demo app", why: "Example", flags: [] },
+    { id: "api", name: "API Service", kind: "component", parentId: "sys", what: "Serves requests", why: "Its own deploy", flags: [], notes: [] },
+  ], connections: [], unmappedFlags: [] });
+  const fake = fakeExplainClaude();
   const previous = process.env.SMARTYPANTS_CLAUDE_BIN;
   process.env.SMARTYPANTS_CLAUDE_BIN = fake.bin;
+  const original = console.error;
+  console.error = () => {};
   try {
-    const result = await handleHook({ cwd: root, event: { type: "deeper", target: "quantum neon" }, timeoutMs: 20000 });
-    assert.equal(result.error, null);
-    assert.equal(result.request.code, true);
-    assert.equal(result.designChanged, false);
-    assert.equal(result.complete, false);
-    assert.equal(loadDesign(root).nodes.length, 0);
-    assert.match(fake.calls()[0].system, /Empty or incomplete retrieval is unresolved/);
-    assert.match(fake.calls()[0].input, /No initial lexical matches/);
+    const unlinked = await handleHook({ cwd: root, event: { type: "deeper", target: "api" }, timeoutMs: 20000 });
+    assert.match(unlinked.error, /^API Service has no code links; build the diagram from code first$/);
+    assert.equal(unlinked.designChanged, false);
+    const unknown = await handleHook({ cwd: root, event: { type: "deeper", target: "quantum neon" }, timeoutMs: 20000 });
+    assert.match(unknown.error, /^no part of the diagram matches "quantum neon"$/);
+    assert.equal(fake.calls().length, 0);
+    assert.equal(loadDesign(root).nodes.length, 2);
   } finally {
+    console.error = original;
     if (previous === undefined) delete process.env.SMARTYPANTS_CLAUDE_BIN;
     else process.env.SMARTYPANTS_CLAUDE_BIN = previous;
   }

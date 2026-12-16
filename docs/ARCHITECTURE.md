@@ -118,14 +118,12 @@ When 60% of the boxes at the current level are expanded, the global level moves 
   score reaches `autoDeepen` (default 3), Smartypants expands it after the turn. One node per
   turn, and never a node that already has children (or notes, for a module).
 
-**From code.** When the project has code (it was caught up, or has enough source files), a deepen
-request first ranks the files whose paths and contents carry the request's terms
-(`src/evidence.js`; `git grep` when available) and sends the ranked list plus outlines of the top
-files as `<code_evidence>`. The Claude builder also gets read-only `Read`, `Grep`, and `Glob`
-(never anything that writes), up to 40 turns and high effort, with a 300 s budget. It must draw
-what the code does, put each module under the component that owns that code, cite a file in every
-note, and compare with the drawn diagram: each disagreement is fixed in the same delta and listed
-in `corrections`, which the CLI prints and `.smartypants/deeper.json` keeps.
+**From code.** When the project has code, going deeper on a part (`src/deeper.js` `runDeeper`)
+reads the file:line links in that part's notes, plus one hop of calls, references and imports
+and the prose-to-handler resolution (`src/explain.js` `open`), in one model call. A system or
+component gets child parts (`parentId` = the part) and their connections; a module gets deep-dive
+facts appended to its notes, each ending in its own links. A part with no links was not drawn from
+code and is refused. The answer is cached under `.smartypants/explain/` by the code it read.
 
 A system expands into components, a component into modules, and a module into terse
 deep-dive `notes` (data model, algorithm, partitioning, failure handling, capacity math) that
@@ -171,10 +169,11 @@ Kubernetes (including Ingress, NetworkPolicy, Gateway, namespaces), Helm (Chart,
 template kinds, subcharts), and Terraform. `boundaries()` turns those into lines such as
 `public entry: Ingress shop hosts shop.example.com routes /api->orders-api`.
 
-- **Catch-up** (`src/catchup.js`, event `catchup`): scan → one reader call per code unit (key
-  files first: manifest, entry points, routers, schema) → one synthesis call at `medium` effort.
-  Progress goes to `.smartypants/catchup.json`; a running or finished catch-up replaces the quick
-  path-sketch seed.
+- **Catch-up** (`src/catchup.js`, event `catchup`): entry points and infrastructure inside
+  `include` → one explainer call (`src/explain.js` `top`) → the system node, its components and
+  their connections, each with its file:line links in `notes`. Nothing below the top level is read
+  until someone goes deeper. Progress goes to `.smartypants/catchup.json`; a running or finished
+  catch-up replaces the quick path-sketch seed.
 - **Turn-end review** (`src/turnend.js`, event `turn-end` from `Stop` / `agent_end`): changed files
   come from `git status`, commits since the last review, and a content-hash ledger, so each change
   is reviewed once. Quiet paths cost nothing; the rest share one selector call with a question per

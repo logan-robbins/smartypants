@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import test from "node:test";
 import { adapterFor, FLAVOR_IDS } from "../src/flavors/index.js";
 import { executeInvestigationTool, investigationRelationships, replayInvestigationStep, runInvestigation, verifyInvestigationClaims } from "../src/investigation.js";
-import { architectureFingerprint, reconcileCatchup, relationshipSignatures } from "../src/reconciliation.js";
 import { createTrace } from "../src/replay.js";
 
 const source = 'import { readSetting } from "./settings.js";\nreadSetting();\n';
@@ -46,10 +44,10 @@ test("generated analysis joins two query results in a bounded subprocess and rep
 });
 
 const claim = { id: "intent:0", status: "supported", subject: "setting", relation: "env", object: "SETTINGS_URL", evidenceIds: ["read-config"], explanation: "The function reads SETTINGS_URL" };
-const empty = { isDesign: false, nodes: [], connections: [], removeNodeIds: [], removeConnectionIds: [], corrections: [], intent: [], claims: [], toolCalls: [] };
+const empty = { isDesign: false, nodes: [], connections: [], removeNodeIds: [], removeConnectionIds: [], intent: [], claims: [], toolCalls: [] };
 test("every flavor uses the same observed tool loop and independent verification request", async () => {
   for (const flavor of FLAVOR_IDS) {
-    const request = adapterFor(flavor).buildRequest({ config: { flavor }, floor: "module", event: { type: "deeper", text: "setting lookup" }, design: { nodes: [] }, existingCode: true });
+    const request = adapterFor(flavor).buildRequest({ config: { flavor }, floor: "module", seed: true, event: { type: "user", text: "setting lookup" }, design: { nodes: [] }, existingCode: true });
     let calls = 0;
     const adapter = { ...adapterFor(flavor), async invoke(invocation) {
       calls++;
@@ -69,19 +67,6 @@ test("every flavor uses the same observed tool loop and independent verification
     assert.deepEqual(trace.steps.map((s) => s.tool), ["relationships", "model", "read", "model", "model", "validate"]);
     assert.equal(verifyInvestigationClaims(snapshot, trace, { semantic }), true);
   }
-});
-
-test("complete reachability loss retires generated code even when an orphan's bytes are unchanged", () => {
-  const system = { id: "sys", kind: "system", name: "System", what: "Runs the CLI", why: "CLI entry" };
-  const node = { id: "setting", parentId: "sys", kind: "component", name: "Settings Lookup", what: "Reads the environment", why: "External configuration" };
-  const before = { nodes: [system, node], connections: [] };
-  const historical = [{ type: "node", id: node.id, fingerprint: architectureFingerprint(node), evidenceIds: [relationship.id], signatures: [relationshipSignatures(semantic).get(relationship.id)], evidence: [{ ...relationship.source, spanHash: createHash("sha256").update(settings.split("\n")[0]).digest("hex") }], evidenceSymbols: [{ id: setting.id, file: setting.file, kind: setting.kind, name: setting.name }] }];
-  const current = { ...semantic, symbols: [main, { ...setting, reachable: false }], edges: [], facts: [] };
-  const changed = { ...snapshot, files: new Map([["main.js", "console.log('ready');\n"], ["settings.js", settings]]) };
-  const input = { before, after: before, historical, complete: true };
-  assert.deepEqual(reconcileCatchup(changed, current, input).removedNodeIds, [node.id]);
-  assert.deepEqual(reconcileCatchup(changed, current, { ...input, complete: false }).removedNodeIds, []);
-  assert.deepEqual(reconcileCatchup(changed, { ...current, symbols: [main] }, input).removedNodeIds, [], "unknown symbol is not proof of lost reachability");
 });
 
 test("relationships are derived once per snapshot and semantic index, and are read-only", () => {

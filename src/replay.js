@@ -10,7 +10,7 @@ const format = 1;
 const idPattern = /^[a-f0-9]{64}$/;
 const secretName = /^(?:\.env(?:\..*)?|\.npmrc|\.netrc|\.pypirc|credentials|id_(?:rsa|ed25519|ecdsa)(?:\.pub)?)$/i;
 const analysisVersion = digest(JSON.stringify([process.versions.node, process.versions.icu,
-  ...["semantic.js", "scan.js", "deployment-evidence.js", "investigation.js", "investigation-script.js", "turnend.js", "reconciliation.js", "replay.js", "../package.json"]
+  ...["semantic.js", "scan.js", "deployment-evidence.js", "investigation.js", "investigation-script.js", "turnend.js", "replay.js", "../package.json"]
     .map((file) => digest(fs.readFileSync(new URL(file, import.meta.url)))),
 ]));
 

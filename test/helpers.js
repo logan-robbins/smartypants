@@ -27,9 +27,10 @@ process.env.META_BASE_URL ??= "http://127.0.0.1:9";
 process.env.SMARTYPANTS_CLAUDE_BIN ??= path.join(os.tmpdir(), "smartypants-no-claude-cli");
 
 /**
- * A stand-in claude CLI for the explainer, run out of process: it answers the
- * top level from the entry point's ref and every walkthrough from block R2,
- * and logs each prompt to calls.jsonl.
+ * A stand-in claude CLI for the explainer on the explain-shop fixture, run out
+ * of process. It answers by schema: the top level (system, components) from the
+ * CLI entry and the helm deployment; a component's parts from orders.py; a
+ * module's facts from payments.py. It logs each prompt to calls.jsonl.
  */
 export function fakeExplainClaude() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "smartypants-fake-explain-"));
@@ -45,11 +46,19 @@ process.stdin.on("end", () => {
   fs.appendFileSync(LOG, JSON.stringify({ input }) + "\n");
   const ref = (file) => (input.match(new RegExp("\\[(R\\d+)\\] " + file)) || [])[1];
   const whole = (r) => [{ ref: r, startLine: 0, endLine: 0 }];
-  const answer = schema.properties.capabilities
-    ? { name: "Shop", oneLine: "Takes orders and charges for them.", audience: [{ who: "Shoppers", how: "A terminal command", links: whole(ref("src/shop/cli.py")) }],
-        capabilities: [{ id: "place-order", title: "An order gets placed and paid", plain: "The shop checks, charges and records an order.", why: "So orders are paid for.", links: [{ ref: ref("src/shop/cli.py"), startLine: 7, endLine: 14 }] }] }
-    : { title: "Placing an order", summary: "Checked, charged, recorded.",
-        steps: [{ id: "check", title: "Check the order", comesIn: "An item", happens: "It is checked.", decides: "Refuse unknown items", goesOut: "A total", keptIn: "", rules: ["Only tea and cake"], limits: ["At most 10"], why: "No unsellable orders.", deeper: true, links: whole(ref("src/shop/orders.py:9")) }] };
+  const part = (id, name, links, extra = {}) => ({ id, name, blurb: name, what: name + " does its one job", why: name + " changes on its own", tier: "service", zone: "", shape: "service", links, ...extra });
+  const answer = schema.properties.system
+    ? { system: { name: "Shop", blurb: "Tea and cake shop", what: "Takes orders from the terminal", why: "One place that sells tea and cake", zone: "", links: whole(ref("src/shop/cli.py")) },
+        components: [
+          part("terminal", "Terminal Command", [{ ref: ref("src/shop/cli.py"), startLine: 7, endLine: 11 }], { tier: "client", shape: "client" }),
+          part("orders", "Order Desk", [{ ref: ref("src/shop/cli.py"), startLine: 12, endLine: 14 }]),
+          part("deploy", "Shop Deployment", whole(ref("helm/templates/deployment.yaml")), { tier: "infra", zone: "k8s" }),
+        ],
+        connections: [{ from: "terminal", to: "orders", kind: "control", label: "place an order" }] }
+    : schema.properties.parts
+      ? { parts: [part("check", "Order Check", whole(ref("src/shop/orders.py"))), part("ledger", "Order Ledger", whole(ref("src/shop/orders.py")), { shape: "store" })],
+          connections: [{ from: "check", to: "ledger", kind: "data", label: "record the order" }] }
+      : { facts: [{ text: "Charges the card before the order is recorded", links: whole(ref("src/shop/payments.py") || "R1") }] };
   process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "", structured_output: answer, total_cost_usd: 0.004, usage: { input_tokens: 100, output_tokens: 20 }, modelUsage: { "claude-test": {} } }));
 });
 `.replace("LOG", JSON.stringify(log));

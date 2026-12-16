@@ -337,7 +337,6 @@
       '<span class="sep"></span><button id="fit" title="Fit (F)">Fit</button><button id="tidy" title="Forget dragged positions and lay everything out again (T)">Tidy</button><button id="expand-all" title="Expand everything">Expand</button>' +
       '<button id="toggle-layout" title="Switch between tiered layers and a left-to-right flow (L)">Layout: Tiers</button>' +
       '<span class="sep"></span><button id="show-intent" title="Intent memory (I)">Intent</button><button id="copy-mermaid" title="Copy Mermaid source">Mermaid</button>' +
-      '<span class="sep"></span><a class="explain-link" href="explain.html" title="What the product does and how it works, read from the code">Explain</a>' +
       "</div></header>" +
       '<div class="legend pill"><span><i class="swatch flow-data"></i>data</span><span><i class="swatch flow-control"></i>control</span><span><i class="swatch zone"></i>boundary</span><span><i class="swatch frame"></i>subgraph</span><span><i class="swatch drift"></i>drift</span>' +
       '<span class="hint">Click to read · drag to move · scroll to zoom · <kbd>F</kbd> fit</span></div>' +
@@ -348,8 +347,7 @@
       '<div id="empty" class="empty" hidden><div><h2>No system on the canvas yet</h2>' +
       "<p>Describe the application in your coding agent. The diagram appears here once smartypants.config.json is at the project root and the turn is about the design.</p>" +
       "<p>Try: <code>Design YouTube top-k</code>, then <code>go deeper on the aggregator</code>.</p>" +
-      '<p>Already have code? <button id="catchup-button" class="primary-button">Build the diagram from code</button></p>' +
-      '<p>Or <a href="explain.html">explain what the code does</a>, one level at a time.</p></div></div>'
+      '<p>Already have code? <button id="catchup-button" class="primary-button">Build the diagram from code</button></p></div></div>'
     );
   }
 

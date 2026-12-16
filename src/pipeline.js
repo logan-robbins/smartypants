@@ -1,19 +1,19 @@
-import fs from "node:fs";
 import path from "node:path";
 import { readConfig } from "./config.js";
-import { autoDeepenTarget, deeperFloor, nextLevel } from "./deeper.js";
+import { autoDeepenTarget, deeperFloor, nextLevel, runDeeper } from "./deeper.js";
 import { codeEvidence } from "./evidence.js";
 import { runInvestigation } from "./investigation.js";
 import { captureSnapshot, createTrace, finishTrace, materializeSnapshot, mayReadSource } from "./replay.js";
 import { inScope, scanProject, renderScan, projectSize } from "./scan.js";
-import { catchupOwnsSeed, loadCatchup, runCatchup, saveCatchup } from "./catchup.js";
+import { catchupOwnsSeed, runCatchup, saveCatchup } from "./catchup.js";
+import { createExplainer } from "./explain.js";
 import { applyDrift } from "./drift.js";
 import { loadEnvFile } from "./env.js";
 import { adapterFor } from "./flavors/index.js";
 import { heuristicAtoms, loadIntent, INTENT_TOKEN_BUDGET, rememberAtoms, renderIntent, saveIntent } from "./intent.js";
 import { createChooser } from "./jev.js";
 import { loadLedger, projectSketch, seedPending } from "./ledger.js";
-import { applyDesign, canvasModel, DESIGN_DIR, loadDesign, markSeeded, saveDesign } from "./model.js";
+import { applyDesign, canvasModel, loadDesign, markSeeded, saveDesign } from "./model.js";
 import { normalizeStdin } from "./normalize.js";
 import { matchNode } from "./salience.js";
 import { recordTurn } from "./stats.js";
@@ -23,9 +23,8 @@ import { driftEvidence, investigateTurnChange, persistTurnReview, recordReviewed
 
 /** Same budget as the background worker: a Claude design turn takes ~15 s. */
 const DEFAULT_TIMEOUT_MS = 90000;
-/** Going deeper on existing code reads files before it answers. */
-export const DEEPER_CODE_TIMEOUT_MS = 300000;
-export const DEEPER_REPORT = "deeper.json";
+/** A seed or drift on existing code reads files before it answers. */
+export const INVESTIGATION_TIMEOUT_MS = 300000;
 
 /** Set on the builder process so a hook it fires (Muse command, Pi extension) returns. */
 export const BUILDER_GUARD = "SMARTYPANTS_BUILDING";
@@ -145,7 +144,7 @@ export async function handleHook(options = {}) {
   const selectorUsage = [];
   const chooser = options.chooser || createChooser(config, { record: (usage) => selectorUsage.push(usage) });
 
-  if (event.type === "catchup") return runCatchupEvent({ cwd, config, adapter, started, timeoutMs });
+  if (event.type === "catchup") return runCatchupEvent({ cwd, config, started });
   if (event.type === "turn-end") return runTurnEnd({ cwd, config, adapter, chooser, selectorUsage, started, timeoutMs, options });
   // With turn-end review, single edits wait for the end of the turn.
   if (event.type === "edit" && config.review === "turn") return inert();
@@ -219,6 +218,7 @@ export async function handleHook(options = {}) {
   // search returns no matches or the quick seed is the first event.
   const size = kind === "deepen" || seeding ? projectSize(cwd) : null;
   const existingCode = kind === "drift" || Boolean(size && (design.seeded || size.source > 0 || size.infra > 0));
+  if (kind === "deepen" && existingCode) return finish(await deepenFromCode({ cwd, config, target, ask: event.target || event.text || "" }));
   let code = null;
   let snapshot = null;
   let trace = null;
@@ -254,15 +254,13 @@ export async function handleHook(options = {}) {
       materialized?.cleanup();
     }
   } else if (seeding) sketch = projectSketch(cwd);
-  // Grounded module ownership can span any existing component.
-  const writeFloor = existingCode && kind === "deepen" ? "module" : floor;
   const legacy = loadLedger(cwd).entries.map((entry) => entry.gist);
   const subjects = kind === "drift" && decision.owners?.length ? decision.owners : undefined;
   const request = adapter.buildRequest({
     config,
     event: kind === "deepen" ? { type: "deeper", text: event.text || `go deeper on ${target?.name || event.target}` } : groundedEvent,
     design: canvasModel(design, config.depth),
-    floor: writeFloor,
+    floor: floor,
     taxonomy: TAXONOMY,
     cwd,
     seed: seeding,
@@ -271,7 +269,6 @@ export async function handleHook(options = {}) {
     intent: writerIntent(intent, subjects),
     target,
     owners: decision.owners || [],
-    code: code?.text || "",
     existingCode,
   });
 
@@ -280,7 +277,7 @@ export async function handleHook(options = {}) {
   let investigation;
   try {
     if (existingCode) {
-      investigated = await withBuilderGuard(() => runInvestigation({ adapter, request, snapshot, semantic: scan.semantic, trace, design, intent: renderIntent(intent), mode: request.kind === "drift" ? "drift" : "design", focusFiles: code.files, timeoutMs: Math.max(timeoutMs, DEEPER_CODE_TIMEOUT_MS) }));
+      investigated = await withBuilderGuard(() => runInvestigation({ adapter, request, snapshot, semantic: scan.semantic, trace, design, intent: renderIntent(intent), mode: request.kind === "drift" ? "drift" : "design", focusFiles: code.files, timeoutMs: Math.max(timeoutMs, INVESTIGATION_TIMEOUT_MS) }));
       parsed = investigated.parsed;
       request.usage = traceUsage(trace);
       investigation = finishTrace(cwd, trace, snapshot);
@@ -298,7 +295,7 @@ export async function handleHook(options = {}) {
 
   try {
     const fresh = loadDesign(cwd);
-    let applied = request.kind === "drift" ? applyDrift(fresh, parsed) : applyDesign(fresh, parsed, writeFloor);
+    let applied = request.kind === "drift" ? applyDrift(fresh, parsed) : applyDesign(fresh, parsed, floor);
     if (!existingCode && request.kind === "seed" && (parsed?.flags || parsed?.diverges === true)) {
       const drifted = applyDrift(applied.design, parsed);
       if (drifted.changed) applied = { design: drifted.design, changed: true };
@@ -342,18 +339,11 @@ export async function handleHook(options = {}) {
     }
     const result = { adapterInvoked: true, request, error: null, designChanged: applied.changed };
     if (existingCode) {
-      result.corrections = (Array.isArray(parsed?.corrections) ? parsed.corrections : []).map(String).filter(Boolean);
       result.codeFiles = [...new Set([...code.files, ...investigated.claims.flatMap((claim) => claim.evidence.map((span) => span.file))])];
       result.investigation = investigation;
       result.coverage = investigated.coverage;
       result.claims = investigated.claims;
       result.complete = investigated.completed && investigated.claims.length > 0 && !investigated.claims.some((claim) => claim.status === "unresolved") && !(scan.semantic.coverage?.unsupported?.length || scan.semantic.coverage?.failed?.length || scan.semantic.coverage?.omitted?.length || scan.semantic.coverage?.entryGaps?.length || scan.semantic.coverage?.unresolved);
-      const report = { at: new Date().toISOString(), target: target?.id || null, ask: event.text || event.target || "", corrections: result.corrections, files: result.codeFiles, investigation: investigation.id, complete: result.complete, coverage: result.coverage, claims: result.claims };
-      if (request.kind === "deepen") {
-        fs.mkdirSync(path.join(cwd, DESIGN_DIR), { recursive: true });
-        fs.writeFileSync(path.join(cwd, DESIGN_DIR, DEEPER_REPORT), `${JSON.stringify(report, null, 2)}\n`);
-      }
-      for (const line of result.corrections) console.error(`smartypants: corrected from code: ${line}`);
     }
     const remaining = timeoutMs - (Date.now() - started);
     if (
@@ -379,19 +369,41 @@ export async function handleHook(options = {}) {
   }
 }
 
-async function runCatchupEvent({ cwd, config, adapter, started, timeoutMs }) {
-  console.error(`smartypants flavor=${config.flavor} kind=catchup`);
+/** A level's model usage as a stats builder entry; a cached level cost nothing. */
+function levelUsage(level) {
+  if (level.cached) return null;
+  const u = level.usage || {};
+  return { inputTokens: u.inputTokens || 0, outputTokens: u.outputTokens || 0, cost: u.cost || 0, model: u.model || null, elapsedMs: u.elapsedMs || 0 };
+}
+
+/**
+ * Going deeper on a part drawn from existing code: its linked code plus one hop,
+ * one explainer call per first open (deeper.js, explain.js).
+ */
+async function deepenFromCode({ cwd, config, target, ask }) {
+  if (!target) return { adapterInvoked: false, request: null, error: `no part of the diagram matches "${ask}"`, designChanged: false };
   try {
-    const result = await runCatchup({ root: cwd, config, adapter, withGuard: withBuilderGuard, timeoutMs: Math.max(timeoutMs, 120000) });
-    const total = (key) => (result.usage || []).reduce((sum, u) => sum + (u[key] || 0), 0);
-    const builder = { inputTokens: total("inputTokens"), outputTokens: total("outputTokens"), reasoningTokens: total("reasoningTokens"), cost: result.state.cost || 0 };
-    recordTurn(cwd, { kind: "catchup", action: "catchup", reason: "code", via: "local", selector: [], builder, builderCalls: result.state.calls || 1, ms: Date.now() - started });
-    return { exitCode: 0, inert: false, adapterInvoked: true, request: null, error: null, designChanged: result.changed, catchup: result.state };
+    const result = await withBuilderGuard(() => runDeeper({ root: cwd, nodeId: target.id, explainer: createExplainer(cwd), auto: config.auto }));
+    const usage = levelUsage(result.level);
+    console.error(`smartypants: deeper on ${target.id} ${result.level.cached ? "reused (unchanged code)" : `read ${result.level.read.files.length} files`}`);
+    return { adapterInvoked: !result.level.cached, request: { kind: "deepen", usage: usage && { ...usage, calls: 1 } }, error: null, designChanged: result.changed, cached: result.level.cached, codeFiles: result.level.read.files };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    // Units read before the failure were still paid for.
-    const spent = loadCatchup(cwd);
-    if (spent?.calls) recordTurn(cwd, { kind: "catchup", action: "catchup", reason: "failed", via: "local", selector: [], builder: { cost: spent.cost }, builderCalls: spent.calls || 1, ms: Date.now() - started });
+    console.error(`smartypants: ${message}`);
+    return { adapterInvoked: false, request: null, error: message, designChanged: false };
+  }
+}
+
+/** Catch-up draws the top level from entry points and infrastructure (catchup.js, explain.js). */
+async function runCatchupEvent({ cwd, config, started }) {
+  console.error(`smartypants flavor=${config.flavor} kind=catchup`);
+  try {
+    const result = await withBuilderGuard(() => runCatchup({ root: cwd, explainer: createExplainer(cwd), auto: config.auto }));
+    const builder = levelUsage(result.level);
+    recordTurn(cwd, { kind: "catchup", action: "catchup", reason: result.level.cached ? "cached" : "code", via: "local", selector: [], builder, builderCalls: 1, ms: Date.now() - started });
+    return { exitCode: 0, inert: false, adapterInvoked: !result.level.cached, request: null, error: null, designChanged: result.changed, catchup: result.state };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
     saveCatchup(cwd, { state: "failed", error: message, message: `Catch-up failed: ${message}` });
     console.error(`smartypants: catch-up failed (${message})`);
     return { exitCode: 0, inert: false, adapterInvoked: true, request: null, error: message, designChanged: false };

@@ -63,11 +63,9 @@ Or as a plugin: `/plugin marketplace add logan-robbins/smartypants` then
 Then just work. Say *"design YouTube top-K"* and the diagram appears; say *"go deeper on the
 aggregator"* (or double-click it) to expand a box; let the agent code and watch for red.
 
-**On a project with code, going deeper investigates the current worktree.** Ask *“go deeper on how credentials rotate”*. Smartypants captures source including local edits and untracked files. It resolves executable entry points and inspects complete symbol spans, callers, registrations and configuration. An empty first search keeps the investigation open. Readers can compose bounded analysis programs using selection, projection, grouping and joins. Each program runs in a separate process on query results from the captured source.
+**On a project with code, the diagram is drawn from the code.** "Build the diagram from code" reads only the entry points and infrastructure (Helm, Docker, compose, Terraform) inside `include`, never tests, docs or scripts, and draws the system and its top-level parts in one model call. "Go deeper" on a part reads the code that part links to plus one hop of calls and imports, and draws its children (or, for a module, its deep-dive facts) in one call. Every part keeps the file:line ranges it was drawn from in its notes, which the side panel shows as deep-dive links. Each answer is cached by the code it read, so unchanged code is never paid for twice.
 
-The builder proposes claims and cites indexed relationships. A separate verifier checks the proposed wording against the relationship and its source spans. Unresolved claims and semantic coverage gaps appear in the investigation report. Static analysis can leave dynamic imports, dispatch targets and unsupported languages unresolved.
-
-Read `.smartypants/deeper.json` for the investigation ID, candidate/cited files, claim outcomes and coverage. Catch-up and turn-end review also record their investigation ID. Run `npx smartypants replay <id>` from the project root to re-run the deterministic steps and check the accepted claims against the recorded model decisions. Replay lists changed source paths if the worktree snapshot has changed. Traces in `.smartypants/investigations/` include source excerpts, prompts, model responses and tool inputs and are ignored by Git.
+Turn-end review records an investigation ID. Run `npx smartypants replay <id>` from the project root to re-run the deterministic steps and check the accepted claims against the recorded model decisions. Replay lists changed source paths if the worktree snapshot has changed. Traces in `.smartypants/investigations/` include source excerpts, prompts, model responses and tool inputs and are ignored by Git.
 
 ## How it compares
 

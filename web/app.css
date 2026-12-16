@@ -254,8 +254,6 @@ kbd { border: 1px solid var(--line); border-bottom-width: 2px; font-size: 11px; 
   white-space: nowrap;
 }
 .tools button:hover { background: #f1f3f8; color: var(--ink); }
-.tools .explain-link { color: var(--accent-ink); font-weight: 600; font-size: 12.5px; text-decoration: none; padding: 5px 9px; border-radius: 8px; }
-.tools .explain-link:hover { background: var(--accent-soft); }
 .tools button:focus-visible, .actions button:focus-visible, #panel-close:focus-visible, .row-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 #zoom-in, #zoom-out { width: 30px; padding: 0; font-size: 16px; }
 #zoom-label { min-width: 44px; text-align: center; color: var(--muted); font-variant-numeric: tabular-nums; }
