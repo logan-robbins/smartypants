@@ -26,9 +26,9 @@ test("an old code-drawn part the answer replaced leaves; its insides and arrows 
   };
   const result = { nodes: [{ id: "app", kind: "system" }, { id: "engine", kind: "component" }, { id: "other", kind: "component" }] };
   const { design: next, dropped } = replaceStale(design, result);
-  assert.deepEqual(dropped, [{ id: "core", name: "Core", replacedBy: "Engine" }, { id: "lost", name: "Lost Part", replacedBy: null }]);
-  assert.deepEqual(next.nodes.map((n) => `${n.id}<${n.parentId}`), ["app<null", "engine<app", "other<app", "core-step<engine", "chat<app"]);
-  assert.deepEqual(next.connections.map((c) => `${c.id}:${c.fromId}>${c.toId}`), ["c2:chat>engine", "c3:engine>other"]);
+  assert.deepEqual(dropped, [{ id: "core", name: "Core", replacedBy: "Engine" }]);
+  assert.deepEqual(next.nodes.map((n) => `${n.id}<${n.parentId}`), ["app<null", "engine<app", "other<app", "core-step<engine", "chat<app", "lost<app", "lost-in<lost"]);
+  assert.deepEqual(next.connections.map((c) => `${c.id}:${c.fromId}>${c.toId}`), ["c2:chat>engine", "c3:engine>other", "c4:lost>engine"]);
   assert.equal(replaceStale(next, result).design, next, "nothing stale: the same design");
 });
 
@@ -149,5 +149,24 @@ test("a tie nothing breaks drops an old part with nothing inside, with its arrow
   const { design: next, dropped } = replaceStale(tied("Old", []), tiedResult);
   assert.deepEqual(dropped, [{ id: "old", name: "Old", replacedBy: null }]);
   assert.deepEqual(next.nodes.map((n) => n.id), ["app", "a", "b"]);
+  assert.deepEqual(next.connections, []);
+});
+
+test("an old part sharing no files with any new part stays with the parts drilled into under it, and goes when it has none", () => {
+  const unmatched = (children) => ({
+    nodes: [
+      box("app", "App", "system", null, ["src/app.py:1-9"]),
+      box("old", "Old", "component", "app", ["src/gone.py:1-9"]),
+      ...children.map((c) => box(c, `Inside ${c}`, "module", "old", ["src/gone.py:2-4"])),
+      box("a", "Alpha", "component", "app", ["src/alpha.py:1-5"]),
+    ],
+    connections: [flow("c1", "old", "a", "work")],
+  });
+  const result = { nodes: [{ id: "app", kind: "system" }, { id: "a", kind: "component" }] };
+  const kept = unmatched(["m1"]);
+  assert.deepEqual(replaceStale(kept, result), { design: kept, dropped: [] });
+  const { design: next, dropped } = replaceStale(unmatched([]), result);
+  assert.deepEqual(dropped, [{ id: "old", name: "Old", replacedBy: null }]);
+  assert.deepEqual(next.nodes.map((n) => n.id), ["app", "a"]);
   assert.deepEqual(next.connections, []);
 });

@@ -10,9 +10,8 @@
  *     most overlapping lines in those files, then the most similar name, then the step
  *     closest to its old step; the parts drilled into under it move there, and its arrows
  *     are redirected there (self-loops and duplicates dropped);
- *   - still tied between new parts: with parts inside it stays (drilled-into modules are
- *     never lost); with nothing inside it goes with its arrows;
- *   - sharing no files with any new part: it goes with its insides and arrows.
+ *   - no clear replacement (still tied, or no new part shares its files): with parts inside
+ *     it stays (drilled-into modules are never lost); with nothing inside it goes with its arrows.
  * A box with no code links was built in conversation: it stays, under the new system when
  * its system was replaced. Removed boxes (removals.js) never reach the result, so they stay out.
  */
@@ -103,8 +102,9 @@ export function replaceStale(design, result) {
   const stale = [];
   for (const node of candidates) {
     const match = oldSystems.has(node.id) ? { node: design.nodes.find((n) => n.id === system.id) } : replacementFor(node, fresh);
-    // Tied between new parts with parts inside: it stays, so drilled-into work is never lost.
-    if (match.tied && hasChildren(node)) continue;
+    // No clear replacement (tied, or no new part shares its files) and parts inside: it stays,
+    // so drilled-into work is never lost.
+    if (!match.node && hasChildren(node)) continue;
     const replacement = match.node;
     if (replacement) redirect.set(node.id, replacement.id);
     stale.push(node);
