@@ -167,3 +167,34 @@ test("the Remove button: POST /remove folds a box into its owner in one call, PO
     child.kill("SIGTERM");
   }
 });
+
+test("a removal is sticky: a later catch-up is told about it and never draws the box again", async () => {
+  const root = shopProject();
+  fs.writeFileSync(path.join(root, "smartypants.config.json"), JSON.stringify({ flavor: "claude", depth: "module", include: ["src/shop"] }));
+  const fake = fakeExplainClaude();
+  const { port, child } = await startServer(root, { SMARTYPANTS_CLAUDE_BIN: fake.bin });
+  const base = `http://127.0.0.1:${port}`;
+  const settled = async () => {
+    for (let i = 0; i < 200; i++) {
+      const model = await (await fetch(`${base}/design.json`)).json();
+      if (!model.busy) return model;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error("the canvas stayed busy");
+  };
+  try {
+    await fetch(`${base}/catchup`, { method: "POST" });
+    await settled();
+    await fetch(`${base}/remove`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: "terminal" }) });
+    assert.equal((await settled()).removal.state, "done");
+    await fetch(`${base}/catchup`, { method: "POST" });
+    const again = await settled();
+    assert.equal(again.catchup.state, "done");
+    assert.deepEqual(again.nodes.map((n) => n.id), ["shop", "orders", "deploy"], "the fake still answers Terminal Command; it is left out");
+    assert.ok(again.connections.every((c) => c.fromId !== "terminal" && c.toId !== "terminal"));
+    assert.equal(fake.calls().length, 3, "the removal changes the catch-up key, so the top level is asked again");
+    assert.match(fake.calls()[2].input, /- Terminal Command: folded into Shop/);
+  } finally {
+    child.kill("SIGTERM");
+  }
+});

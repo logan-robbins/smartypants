@@ -88,6 +88,23 @@ test("the top level is the system, its components and their connections, with va
   assert.equal(level.usage.cost, 0.01);
 });
 
+test("parts the reader removed are named in the prompt and key the level; none keeps the cached level", async () => {
+  const root = shopProject();
+  const model = fakeModel();
+  const explainer = () => createExplainer(root, { call: model.call, model: "fake", effort: "high" });
+  const plain = await explainer().top();
+  assert.equal(model.prompts[0].prompt.includes("Removed by the reader"), false);
+  assert.equal((await explainer().top({ removed: [] })).key, plain.key, "no removal: the same cached level");
+  assert.equal(model.prompts.length, 1);
+  const removed = [{ name: "Shop Cluster", ownerName: "Order Desk", reason: "Runs the order desk" }];
+  const level = await explainer().top({ removed });
+  assert.notEqual(level.key, plain.key);
+  assert.equal(model.prompts.length, 2);
+  assert.match(model.prompts[1].prompt, /never draw them or an equivalent part again[^]*- Shop Cluster: folded into Order Desk \(Runs the order desk\)/);
+  await explainer().open({ node, trail, links: [{ file: "src/shop/cli.py", startLine: 12, endLine: 14 }], known, removed });
+  assert.match(model.prompts[2].prompt, /- Shop Cluster: folded into Order Desk/);
+});
+
 test("opening a component makes one call that follows its code, keeps connections to known parts, and caches by content", async () => {
   const root = shopProject();
   const model = fakeModel();

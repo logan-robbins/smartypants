@@ -8,6 +8,7 @@
  */
 import { detailResult, noteLinks, partsResult } from "./explain-design.js";
 import { applyDesign, loadDesign, saveDesign } from "./model.js";
+import { loadRemovals, withoutRemoved } from "./removals.js";
 import { slug } from "./taxonomy.js";
 
 const ATOM_WEIGHT = { N: 1, D: 1, F: 1, X: 1, "!": 2, E: 0.5, Q: 0.5, G: 0 };
@@ -76,12 +77,13 @@ export async function runDeeper({ root, nodeId, explainer, auto = false }) {
   if (!node) throw new Error(`no part "${nodeId}" on the diagram`);
   const links = noteLinks(node.notes);
   if (!links.length) throw new Error(`${node.name} has no code links; build the diagram from code first`);
-  const level = await explainer.open({ node, trail: trailOf(design, node), links, known: knownParts(design, node) });
+  const { removed } = loadRemovals(root);
+  const level = await explainer.open({ node, trail: trailOf(design, node), links, known: knownParts(design, node), removed: removed.filter((r) => r.parentId === node.id) });
   const fresh = loadDesign(root);
   const current = fresh.nodes.find((n) => n.id === nodeId);
   if (!current) throw new Error(`${node.name} was removed while going deeper`);
   const parsed = current.kind === "module" ? detailResult(current, level) : partsResult(fresh, current, level);
-  const applied = applyDesign(fresh, parsed, "module");
+  const applied = applyDesign(fresh, withoutRemoved(parsed, removed), "module");
   let next = applied.design;
   if (auto && applied.changed) next = { ...next, level: nextLevel(next) };
   if (applied.changed) saveDesign(root, next);
