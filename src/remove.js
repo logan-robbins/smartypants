@@ -98,7 +98,7 @@ export function removePrompt(context, removed = []) {
     `The reader removed "${box.name}" (${box.id}) from the diagram.`,
     "Think it through before you answer:",
     "1. What job did this box do on the path from in to out? Follow its arrows: what reached it, what it decided or kept, what it handed on.",
-    "2. Which remaining box is the most natural owner of that job: usually the neighbour on the flow that hands it work or takes its output, or its parent. Pick one (ownerId).",
+    "2. Which remaining box is the most natural owner of that job: usually the neighbour on the flow that hands it work or takes its output, or its parent. The owner is its parent or a box at its own level (a component folds into a component, a module into a module). Pick one (ownerId).",
     "3. For each arrow that went through the removed box (A to it, it to B), what now moves directly between A and B? Rewire it as A to B with that as the label, in plain words naming what moves. Merge an arrow that now duplicates another; drop one that no longer means anything.",
     "4. Which words on the owner change so that its blurb, what and why include the folded job? Rewrite each as one plain sentence; keep its name unless it no longer fits. Its code links move to the owner for you.",
     "5. For each box inside the removed one: it folds up with it (list it in removeNodeIds) unless it still matters on its own; then return it with a new parentId among the remaining boxes of the right level (a module sits in a component, a component in the system). Nothing is left inside a removed box.",
@@ -138,6 +138,7 @@ export function readRemoval(answer, design, context) {
   if (!owner) fail(`its owner "${ownerId}" is not on the diagram`);
   if (removed.has(ownerId) || inside.has(ownerId)) fail(`its owner "${ownerId}" is inside the removed box`);
   if (!local.has(ownerId) || children.some((c) => c.id === ownerId)) fail(`its owner "${ownerId}" is neither its parent nor a box it exchanges work with`);
+  if (ownerId !== box.parentId && owner.kind !== box.kind) fail(`its owner "${owner.name}" is a ${owner.kind}; a ${box.kind} folds into its parent or another ${box.kind}`);
   const updates = new Map();
   for (const raw of list(answer?.nodes)) {
     const id = text(raw?.id);

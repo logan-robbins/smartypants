@@ -115,6 +115,17 @@ for (const [what, change, error] of bad) {
   });
 }
 
+test("a component folds into its parent or another component, never into a module it talks to", async () => {
+  const root = project();
+  const design = loadDesign(root);
+  saveDesign(root, { ...design, nodes: [...design.nodes, node("bm", "Request Handler", "module", "b")], connections: [...design.connections, { id: "xbm", fromId: "x", toId: "bm", kind: "data", label: "spans" }] });
+  const file = fs.readFileSync(designPath(root), "utf8");
+  await assert.rejects(runRemove({ root, nodeId: "x", call: fake(answer({ ownerId: "bm", nodes: [] })).call }), /"Request Handler" is a module; a component folds into its parent or another component/);
+  assert.equal(fs.readFileSync(designPath(root), "utf8"), file);
+  const { design: folded } = await runRemove({ root, nodeId: "x", call: fake(answer({ ownerId: "app", nodes: [] })).call });
+  assert.ok(folded.nodes.find((n) => n.id === "app").notes.join(" ").includes("src/trace.py:1-40"), "the parent may own it");
+});
+
 test("the system box cannot be removed and the call is never made", async () => {
   const root = project();
   const { call, calls } = fake(answer());
