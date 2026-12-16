@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { entryFiles, evidenceHash, nodeEvidence, renderEvidence, resolveLinks, topEvidence } from "../src/explain-evidence.js";
 import { loadExplainSource } from "../src/explain-scope.js";
-import { shopProject } from "./helpers.js";
+import { notesProject, shopProject } from "./helpers.js";
 
 const AUX_MARKERS = ["TEST_MARKER", "FIXTURE_MARKER", "DOCS_MARKER", "README_MARKER", "SCRIPT_MARKER", "BENCH_MARKER"];
 
@@ -18,12 +18,30 @@ test("the top level reads entry points and infra, never a module behind an entry
   const { scope, snapshot, semantic } = loadExplainSource(shopProject());
   assert.deepEqual(entryFiles(snapshot, semantic), ["src/shop/cli.py"]);
   const evidence = topEvidence(snapshot, semantic, scope);
-  assert.deepEqual(evidence.blocks.map((b) => b.file), ["src/shop/cli.py", "Dockerfile", "helm/Chart.yaml", "helm/templates/deployment.yaml"]);
+  assert.deepEqual(evidence.blocks.filter((b) => b.text != null).map((b) => b.file), ["src/shop/cli.py", "Dockerfile", "helm/Chart.yaml", "helm/templates/deployment.yaml"]);
+  assert.deepEqual(evidence.blocks.filter((b) => b.listed).map((b) => [b.file, b.text]), [["src/shop/orders.py", null], ["src/shop/payments.py", null]], "the modules behind it are citable by location only");
   const text = renderEvidence(evidence);
   assert.equal(text.includes("def main(argv=None):"), true);
   assert.equal(text.includes("ORDER_ENGINE_MARKER"), false, "orders.py sits behind the entry point");
   assert.equal(text.includes("PAYMENT_MARKER"), false);
   for (const marker of AUX_MARKERS) assert.equal(text.includes(marker), false, marker);
+});
+
+test("the top level maps the packages behind the entry point by name and edge, never by code", () => {
+  const { scope, snapshot, semantic } = loadExplainSource(notesProject());
+  const evidence = topEvidence(snapshot, semantic, scope);
+  assert.deepEqual([...new Set(evidence.blocks.filter((b) => b.text != null).map((b) => b.file))], ["src/notes/cli.py", "Dockerfile"]);
+  const text = renderEvidence(evidence);
+  assert.match(text, /- package engine\/: 3 files/);
+  assert.match(text, /- package store\/: 2 files/);
+  assert.match(text, /engine\/[^\n]*\n(?:  [^\n]*\n)*  uses: store\/ \(call \d+, import \d+/);
+  assert.match(text, /used by: cli\.py/);
+  const ingest = evidence.blocks.find((b) => b.file === "src/notes/engine/ingest.py");
+  assert.equal(ingest.text, null);
+  assert.match(text, new RegExp(`\\[${ingest.ref}\\] src/notes/engine/ingest\\.py`), "a package file is citable by its ref");
+  assert.equal(text.includes(`[${ingest.ref}] src/notes/engine/ingest.py:1-`), false, "listed files have no block of their own");
+  for (const marker of ["INGEST_ENGINE_MARKER", "STORE_FILE_MARKER", "def extract_claims", "MAX_NOTE = 200"]) assert.equal(text.includes(marker), false, marker);
+  assert.deepEqual(resolveLinks(evidence, [{ ref: ingest.ref, startLine: 0, endLine: 0 }]), [{ file: "src/notes/engine/ingest.py", startLine: 1, endLine: 16 }]);
 });
 
 test("opening a node follows calls and imports out of the code it links to", () => {

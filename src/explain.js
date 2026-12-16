@@ -295,7 +295,7 @@ export function createExplainer(root, { call = null, model = null, effort = null
       const { json, usage } = await configured.call({ kind: `explain-${kind}`, instructions: EXPLAIN_INSTRUCTIONS, prompt, schema });
       const level = {
         version: EXPLAIN_VERSION, key, kind, ...read(json, evidence),
-        read: { files: [...new Set(evidence.blocks.map((b) => b.file))], blocks: evidence.blocks.length, shown: evidence.blocks.filter((b) => b.text != null).length },
+        read: { files: [...new Set(evidence.blocks.filter((b) => b.text != null).map((b) => b.file))], blocks: evidence.blocks.length, shown: evidence.blocks.filter((b) => b.text != null).length },
         usage: { cost: usage?.cost ?? null, elapsedMs: usage?.elapsedMs ?? Date.now() - started, model: usage?.model ?? configured.model, inputTokens: usage?.inputTokens ?? null, outputTokens: usage?.outputTokens ?? null },
         generatedAt: now(),
       };
