@@ -640,6 +640,8 @@
       own.forEach(function (item) { (levels[depth[item.id]] = levels[depth[item.id]] || []).push(item); });
       levels = levels.filter(Boolean);
       if (levels.length < 2 || levels.length > 3) levels = [own];
+      // Numbered steps wrap as one run in step order.
+      if (stepped) levels = [own.slice().sort(function (a, b) { return journey[a.id] - journey[b.id]; })];
       var subRows = [];
       levels.forEach(function (level) {
         var parts = Math.ceil(level.length / per);
@@ -813,6 +815,8 @@
       list.forEach(function (node) { local[node.id] = true; });
       var sizes = evenSizes(list, function () { return 0; });
       var items = list.map(function (node) { return itemFor(node, sizes[node.id]); });
+      // Numbered parts inside a box read as one run in step order, wrapped, not split into tier rows.
+      if (items.every(function (item) { return item.step; })) items.forEach(function (item) { item.rank = 0; item.sub = 0; item.last = false; });
       var links = connections.filter(function (c) { return local[c.fromId] && local[c.toId]; }).map(function (c) { return { from: c.fromId, to: c.toId }; });
       if (actor[cid]) {
         list.slice(1).forEach(function (node) {

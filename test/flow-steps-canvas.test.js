@@ -74,3 +74,15 @@ test("each card carries its step as a small badge in its upper right corner", ()
   const plain = render({ ...scene.nodes.find((n) => n.id === "pay"), step: "" }, {});
   assert.equal(plain.includes("step-badge"), false, "no step, no badge");
 });
+
+test("tiers: numbered parts inside a box run in step order across tiers, wrapping row by row", () => {
+  const design = stored();
+  const tiers = ["worker", "service", "database", "worker", "service", "platform", "worker", "service"];
+  design.nodes.push(...tiers.map((tier, i) => ({ id: `pay-${i}`, name: `Pay Step ${i}`, kind: "module", parentId: "pay", tier, what: `Pays part ${i}`, why: `Paying has part ${i}`, step: `#3.${8 - i}` })));
+  const scene = buildScene(canvasModel(design, "module"));
+  const inside = scene.nodes.filter((n) => n.parentId === "pay").sort((a, b) => Number(a.step.split(".")[1]) - Number(b.step.split(".")[1]));
+  for (let i = 1; i < inside.length; i++) {
+    const [a, b] = [inside[i - 1], inside[i]];
+    assert.ok(a.y < b.y || (a.y === b.y && a.x < b.x), `${a.step} before ${b.step} (reading order): ${a.x},${a.y} ${b.x},${b.y}`);
+  }
+});

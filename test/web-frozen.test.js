@@ -12,7 +12,7 @@ const web = path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)),
 // the Remove action Logan asked for (a Remove button beside Center, Delete/Backspace, Cmd+Z undo),
 // and the flow steps Logan approved for that feature only: a small "#1"/"#1.2" badge in each box's upper
 // right corner (app.js nodeSvg + one app.css rule) and step-ordered placement (scene.cjs: boxes in a row,
-// and the flow layout's roots, follow the numbered steps).
+// the flow layout's roots, and the parts inside a box as one wrapped run, follow the numbered steps).
 // The mechanics that find code, build the diagram and write the blurbs change; this does not.
 const FROZEN = {
   "app.css": "c31f16188510caaec755c1a8da48c4e69281e283",
@@ -20,7 +20,7 @@ const FROZEN = {
   "history.cjs": "f0546edc70993ce8bf6160d2bd9705364df9885b",
   "index.html": "b6bb47295dfd94c22f2a5a29455e4fc4b5d81952",
   "route.cjs": "ebf4207f47c25bc32b839a5a9644a2f02d979fb9",
-  "scene.cjs": "f83dc82074f7cb5d0a5b6a404428ccf8a186d70c",
+  "scene.cjs": "ca59defa69dc7360d2931ca9401674d14385dc94",
   "space.cjs": "3f0eb8167128d06292911220540ed9970ebd8315",
 };
 
