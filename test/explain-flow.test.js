@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createExplainer } from "../src/explain.js";
+import { runCatchup } from "../src/catchup.js";
+import { createExplainer, EXPLAIN_INSTRUCTIONS, MAX_COMPONENTS, TOP_SCHEMA } from "../src/explain.js";
+import { noteLinks } from "../src/explain-design.js";
 import { notesProject } from "./helpers.js";
 
 /** The ref the evidence gives `file`, as a block ("[R3] file:1-9") or in the package map ("[R3] file"). */
@@ -36,10 +38,56 @@ function notesModel() {
         usage,
       };
     }
-    throw new Error(`unexpected ${kind}`);
+    const ingest = refFor(prompt, "src/notes/engine/ingest.py");
+    if (schema.properties.facts) return { json: { facts: [{ text: "Refuses a note longer than 200 characters", links: whole(ingest) }] }, usage };
+    const read = refFor(prompt, "src/notes/engine/read.py");
+    return {
+      json: {
+        parts: [part("intake", "Note Intake", whole(ingest)), ...(read ? [part("finder", "Claim Finder", whole(read))] : [])],
+        connections: [{ from: "person", to: "intake", kind: "data", label: "note text" }],
+      },
+      usage,
+    };
   }
   return { call, prompts };
 }
+
+const FLOW_STEPS = [/where a request or data enters/i, /each step it passes through, in order/i, /what is decided/i, /what is stored, and where/i, /what comes out, and to whom/i];
+
+test("every level is asked to trace the flow from in to out before it draws", async () => {
+  for (const step of FLOW_STEPS) assert.match(EXPLAIN_INSTRUCTIONS, step);
+  assert.match(EXPLAIN_INSTRUCTIONS, /never claim that something is absent/i);
+  assert.match(TOP_SCHEMA.properties.components.description, new RegExp(`4 to ${MAX_COMPONENTS} components`));
+  assert.match(TOP_SCHEMA.properties.components.description, /internal packages that carry its logic, from the package map: tier service/);
+  assert.match(TOP_SCHEMA.properties.connections.items.properties.label.description, /What moves along this step/);
+  const model = notesModel();
+  const explainer = createExplainer(notesProject(), { call: model.call });
+  await explainer.top();
+  const component = { id: "engine", name: "Note Engine", kind: "component", what: "Keeps and finds notes" };
+  await explainer.open({ node: component, trail: [{ name: "Notes" }, { name: component.name }], links: [{ file: "src/notes/engine/ingest.py", startLine: 1, endLine: 16 }], known: [{ id: "person", name: "Terminal User", kind: "component" }] });
+  const module = { id: "ingest", name: "Note Intake", kind: "module", what: "Splits a note into claims" };
+  await explainer.open({ node: module, trail: [{ name: "Notes" }, { name: component.name }, { name: module.name }], links: [{ file: "src/notes/engine/ingest.py", startLine: 10, endLine: 15 }] });
+  assert.deepEqual(model.prompts.map((p) => p.kind), ["explain-top", "explain-parts", "explain-detail"]);
+  const [top, parts, detail] = model.prompts.map((p) => p.prompt);
+  assert.match(top, /First trace each path from in to out/);
+  assert.match(top, /internal packages that carry the logic: each package where real work happens on a path is a component with tier service/);
+  assert.match(parts, /First trace how work moves through it, from in to out/);
+  assert.match(parts, /a write or ingest, then a background job, then a read/);
+  assert.match(detail, /First follow the data through it, from in to out/);
+});
+
+test("catch-up draws the internal package as a top-level service component linked to its files", async () => {
+  const root = notesProject();
+  const { design } = await runCatchup({ root, explainer: createExplainer(root, { call: notesModel().call }) });
+  const system = design.nodes.find((n) => n.kind === "system");
+  const engine = design.nodes.find((n) => n.name === "Note Engine");
+  assert.equal(engine.kind, "component");
+  assert.equal(engine.tier, "service");
+  assert.equal(engine.parentId, system.id, "a package sits beside the process that runs it, under the system");
+  assert.deepEqual(noteLinks(engine.notes).map((l) => l.file), ["src/notes/engine/ingest.py", "src/notes/engine/read.py"]);
+  const labels = design.connections.map((c) => c.label).sort();
+  assert.deepEqual(labels, ["extracted claims", "note text"]);
+});
 
 test("the top prompt holds the package map's names and edges and no code behind the entry point", async () => {
   const model = notesModel();
