@@ -38,6 +38,19 @@
       .replace(/^-+|-+$/g, "");
   }
 
+  /** A flow step label ("#2.1") as its numbers, or null. */
+  function stepKey(step) {
+    var m = /^#(\d+(?:\.\d+)*)$/.exec(String(step || ""));
+    return m ? m[1].split(".").map(Number) : null;
+  }
+
+  /** Along the flow: #1 < #1.2 < #2; unnumbered last. */
+  function compareSteps(a, b) {
+    if (!a || !b) return (a ? 0 : 1) - (b ? 0 : 1);
+    for (var i = 0; i < Math.min(a.length, b.length); i += 1) if (a[i] !== b[i]) return a[i] - b[i];
+    return a.length - b.length;
+  }
+
   function findNode(nodes, id) {
     if (!id) return null;
     var want = String(id);
@@ -185,6 +198,7 @@
       id: node.id,
       kind: node.kind,
       name: node.name,
+      step: stepKey(node.step) ? node.step : "",
       group: node.group || "",
       what: node.what || "",
       why: node.why || "",
@@ -233,7 +247,7 @@
    *   - A rank gap is as wide as the arrows and labels crossing it need.
    *   - An arrow spanning several ranks reserves a lane in each rank it passes,
    *     so it has a corridor and never has to cut through a card.
-   * items: [{ id, w, h }]  links: [{ from, to, lab }] (lab = label extent along the rank axis)
+   * items: [{ id, w, h, step? }]  links: [{ from, to, lab }] (lab = label extent along the rank axis)
    * opt: { rowGap } -> { at: { id: { x, y, w, h } }, w, h }
    */
   function layered(items, links, opt) {
@@ -270,7 +284,10 @@
     links.forEach(function (link, i) { if (firstSend[link.from] == null) firstSend[link.from] = i; });
     var indegree = {};
     links.forEach(function (link) { if (link.from !== link.to) indegree[link.to] = (indegree[link.to] || 0) + 1; });
+    // Numbered flow steps, when every item has one, pick the roots: a cycle breaks where the flow returns.
+    var stepped = items.length > 0 && items.every(function (item) { return item.step; });
     ids.slice().sort(function (a, b) {
+      if (stepped) return compareSteps(items[index[a]].step, items[index[b]].step) || index[a] - index[b];
       var ra = indegree[a] ? 1 : 0;
       var rb = indegree[b] ? 1 : 0;
       if (ra !== rb) return ra - rb;
@@ -519,6 +536,8 @@
     var sepGap = options.sepGap || ZONE_SEP;
     var rowGap = options.rowGap || TIER_GAP;
     var rowGaps = options.rowGaps || [];
+    // Numbered flow steps, when every item has one, set the order inside each row outright.
+    var stepped = items.length > 0 && items.every(function (item) { return item.step; });
     var index = {};
     items.forEach(function (item, i) { index[item.id] = i; });
     var neighbors = {};
@@ -558,6 +577,10 @@
         });
       }
     });
+    if (stepped) {
+      items.slice().sort(function (a, b) { return compareSteps(a.step, b.step) || index[a.id] - index[b.id]; })
+        .forEach(function (item, i) { journey[item.id] = i; });
+    }
     function zoneKey(item) {
       return (item.last ? "last|" : "") + (options.flat ? "" : item.zone || "");
     }
@@ -578,11 +601,11 @@
         block.sub = Math.min(block.sub, item.sub || 0);
       });
       var keys = Object.keys(blocks).sort(function (a, b) {
-        return (blocks[a].last ? 1 : 0) - (blocks[b].last ? 1 : 0) || blocks[a].sub - blocks[b].sub || zoneOrder[a] - zoneOrder[b];
+        return (blocks[a].last ? 1 : 0) - (blocks[b].last ? 1 : 0) || (stepped ? 0 : blocks[a].sub - blocks[b].sub) || zoneOrder[a] - zoneOrder[b];
       });
       row.forEach(function (item) { item.block = keys.indexOf(zoneKey(item)); });
       return row.sort(function (a, b) {
-        return a.block - b.block || (a.sub || 0) - (b.sub || 0) || journey[a.id] - journey[b.id];
+        return a.block - b.block || (stepped ? 0 : (a.sub || 0) - (b.sub || 0)) || journey[a.id] - journey[b.id];
       });
     }
     function gapOf(a, b) {
@@ -662,8 +685,9 @@
           var xs = near.map(center).sort(function (a, b) { return a - b; });
           want[item.id] = (xs[Math.floor((xs.length - 1) / 2)] + xs[Math.ceil((xs.length - 1) / 2)]) / 2;
         });
-        // Reorder by pull inside each boundary block; blocks keep their order.
+        // Reorder by pull inside each boundary block; blocks keep their order. Numbered steps keep theirs.
         row.sort(function (a, b) {
+          if (stepped) return a.block - b.block || journey[a.id] - journey[b.id];
           return a.block - b.block || (a.sub || 0) - (b.sub || 0) || want[a.id] - want[b.id] || journey[a.id] - journey[b.id];
         });
         // Move as little as possible while keeping order and gaps.
@@ -780,7 +804,7 @@
     }
     function itemFor(node, size) {
       var tier = inferTier(node);
-      return { id: node.id, w: size.w, h: size.h, rank: TIER_ORDER[tier], sub: WITHIN_ROW[tier] || 0, last: tier === "external", zone: node.zone || "" };
+      return { id: node.id, w: size.w, h: size.h, rank: TIER_ORDER[tier], sub: WITHIN_ROW[tier] || 0, last: tier === "external", zone: node.zone || "", step: stepKey(node.step) };
     }
     var inner = {};
     Object.keys(members).forEach(function (cid) {
@@ -1743,9 +1767,19 @@
   }
 
   function buildScene(design) {
-    design = pruneRollups(design);
+    design = byStep(pruneRollups(design));
     if (design && design.direction && design.direction !== "tiers") return buildFlowScene(design);
     return tieredScene(design);
+  }
+
+  /** The nodes in flow-step order (#0, #1, #1.1, #2…; unnumbered after, as they were). */
+  function byStep(design) {
+    var nodes = design && Array.isArray(design.nodes) ? design.nodes : null;
+    if (!nodes) return design;
+    var sorted = nodes.map(function (node, i) { return { node: node, key: stepKey(node.step), i: i }; })
+      .sort(function (a, b) { return compareSteps(a.key, b.key) || a.i - b.i; })
+      .map(function (entry) { return entry.node; });
+    return Object.assign({}, design, { nodes: sorted });
   }
 
   /**
@@ -1870,7 +1904,7 @@
         var list = [byId[cid]].concat(members[cid]);
         var local = {};
         list.forEach(function (node) { local[node.id] = true; });
-        var items = list.map(function (node) { var size = dims(node); return { id: node.id, w: size.w, h: size.h }; });
+        var items = list.map(function (node) { var size = dims(node); return { id: node.id, w: size.w, h: size.h, step: stepKey(node.step) }; });
         var links = connections.filter(function (c) { return local[c.fromId] && local[c.toId]; }).map(function (c) { return { from: c.fromId, to: c.toId, lab: lab(c) }; });
         // Unlinked modules hang off their component so the cluster reads in flow order.
         list.slice(1).forEach(function (node) {
@@ -1883,10 +1917,10 @@
       rest.forEach(function (node) {
         if (ownerOf(node.id) !== node.id) return;
         if (inner[node.id]) {
-          topItems.push({ id: node.id, w: inner[node.id].w + CLUSTER_PAD * 2 + titleAlongX, h: inner[node.id].h + CLUSTER_PAD * 2 + titleAlongY });
+          topItems.push({ id: node.id, w: inner[node.id].w + CLUSTER_PAD * 2 + titleAlongX, h: inner[node.id].h + CLUSTER_PAD * 2 + titleAlongY, step: stepKey(node.step) });
         } else {
           var size = dims(node);
-          topItems.push({ id: node.id, w: size.w, h: size.h });
+          topItems.push({ id: node.id, w: size.w, h: size.h, step: stepKey(node.step) });
         }
       });
       var topLinks = [];
