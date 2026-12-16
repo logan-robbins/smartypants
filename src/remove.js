@@ -49,7 +49,7 @@ export const REMOVE_INSTRUCTIONS = [
   "Reason as much as you need, then return JSON only, matching the schema.",
 ].join("\n");
 
-const line = (n) => `${n.id} | ${n.name} | ${n.kind}${n.tier ? ` | tier ${n.tier}` : ""}${n.parentId ? ` | inside ${n.parentId}` : ""}`;
+const line = (n) => `${n.id} | ${n.name} | ${n.kind}${n.step ? ` | step ${n.step}` : ""}${n.tier ? ` | tier ${n.tier}` : ""}${n.parentId ? ` | inside ${n.parentId}` : ""}`;
 
 function describe(n, { links = true } = {}) {
   const rows = [line(n)];
@@ -230,7 +230,7 @@ const connectionId = (c) => `flow-${slug(`${c.fromId}-${c.toId}-${c.kind}-${c.la
 
 /**
  * The plan applied. Unrelated nodes and arrows are the same objects as before.
- * -> {design, before: {nodes, connections}, after: {nodeIds, connectionIds}}
+ * -> {design, before: {nodes, connections, steps}, after: {nodeIds, connectionIds}}
  */
 export function applyRemoval(design, plan) {
   const byId = new Map(design.nodes.map((n) => [n.id, n]));
@@ -238,7 +238,9 @@ export function applyRemoval(design, plan) {
   const folded = [...plan.removed].map((id) => byId.get(id)).filter(Boolean);
   const ownerNotes = foldNotes(owner, folded);
   const changedIds = new Set([...plan.updates.keys(), plan.ownerId]);
-  const before = { nodes: [...folded, ...[...changedIds].map((id) => byId.get(id))].map((n) => structuredClone(n)), connections: [] };
+  // Every step label as it was: saving closes the removed box's gap, and undo puts the numbering back exactly.
+  const steps = Object.fromEntries(design.nodes.filter((n) => n.step).map((n) => [n.id, n.step]));
+  const before = { nodes: [...folded, ...[...changedIds].map((id) => byId.get(id))].map((n) => structuredClone(n)), connections: [], steps };
   const nodes = design.nodes.filter((n) => !plan.removed.has(n.id)).map((n) => {
     if (!changedIds.has(n.id)) return n;
     const update = plan.updates.get(n.id) || {};

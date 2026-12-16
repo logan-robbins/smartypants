@@ -117,7 +117,11 @@ AlloyDB, GCS), twenty, and immich:
 | Data | caches beside the databases they front |
 | Storage | always the bottom row |
 
-Inside a row the journey runs left to right. Dashed frames are network and trust boundaries.
+Inside a row the journey runs left to right. Each box carries its step along the data flow in its
+upper-right corner (`#1`, `#2` at the top level; `#2.1`, `#2.2` inside `#2`): the explainer numbers
+each level from where data enters to where it leaves, boxes in a row and the parts inside a box are
+placed in that order, and a removal renumbers so every level stays contiguous. Dashed frames are
+network and trust boundaries.
 Everything is clickable and draggable — boxes, subgraphs, arrows, frames, layer labels. A click
 leads with **why the part exists** (the requirement or trade-off that forces it), then what it
 does, deep-dive notes, flows, drift, and the intent recorded about it.

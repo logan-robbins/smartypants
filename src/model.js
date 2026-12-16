@@ -8,6 +8,7 @@ import {
   isStorableNode,
   slug,
 } from "./taxonomy.js";
+import { isStep, numberSteps } from "./steps.js";
 
 export const DESIGN_DIR = ".smartypants";
 export const DESIGN_FILE = "design.json";
@@ -85,6 +86,7 @@ function nodeExtras(source) {
   const zone = readShort(source.zone, 6, 40);
   const blurb = readShort(source.blurb, 10, 70);
   return {
+    ...(isStep(source.step) ? { step: source.step } : {}),
     ...(blurb ? { blurb } : {}),
     ...(tier ? { tier } : {}),
     ...(zone ? { zone } : {}),
@@ -135,7 +137,8 @@ export function loadDesign(root) {
 export function saveDesign(root, design) {
   const file = designPath(root);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const body = `${JSON.stringify(orderDesign(design), null, 2)}\n`;
+  // Every saved design is numbered along its flow (steps.js): a removal or a new level never leaves a gap.
+  const body = `${JSON.stringify(orderDesign(numberSteps(design)), null, 2)}\n`;
   const temp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(temp, body);
   fs.renameSync(temp, file);
@@ -366,6 +369,7 @@ function snapshot(design) {
       what: node.what,
       why: node.why,
       shape: node.shape || null,
+      step: node.step || null,
       blurb: node.blurb || null,
       tier: node.tier || null,
       zone: node.zone || null,
@@ -449,7 +453,7 @@ export function applyDesign(design, result, floor = DEFAULT_FLOOR) {
       match.what = node.what;
       match.why = node.why;
       if (node.shape) match.shape = node.shape;
-      for (const key of ["blurb", "tier", "zone"]) if (node[key]) match[key] = node[key];
+      for (const key of ["step", "blurb", "tier", "zone"]) if (node[key]) match[key] = node[key];
       if (node.notes?.length) match.notes = readNotes([...(match.notes || []), ...node.notes]);
       continue;
     }

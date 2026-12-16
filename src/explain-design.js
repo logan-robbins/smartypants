@@ -8,8 +8,11 @@
  * A node's code links are kept in its notes as "file:start-end" (the panel's
  * "Deep dive" list); a fact carries its links in a trailing "(file:start-end)".
  * noteLinks reads them back, so the next open starts from the code this node was drawn from.
+ * A part's step (1..N along the level's flow) becomes its label: the system is #0, its
+ * components #N, the parts inside #N are #N.M (steps.js keeps them contiguous on save).
  */
 import { readableName } from "./model.js";
+import { childStep } from "./steps.js";
 import { slug } from "./taxonomy.js";
 
 /** Links per fact kept in its trailing citation; clipNote keeps a citation of up to 120 characters. */
@@ -72,9 +75,9 @@ function result({ nodes, connections }) {
   return { isDesign: true, nodes, connections, removeNodeIds: [], removeConnectionIds: [], intent: [] };
 }
 
-function partNode(part, kind, parentId) {
+function partNode(part, kind, parentId, parentStep) {
   return {
-    id: part.id, name: part.name, blurb: part.blurb, tier: part.tier, zone: part.zone, kind, grain: kind, parentId,
+    id: part.id, step: childStep(parentStep, part.step), name: part.name, blurb: part.blurb, tier: part.tier, zone: part.zone, kind, grain: kind, parentId,
     shape: part.shape, what: part.what, why: part.why, notes: part.links.map(linkNote),
   };
 }
@@ -84,8 +87,8 @@ export function topResult(design, level) {
   const { system } = level;
   const systemId = slug(system.name);
   const nodes = [
-    { id: systemId, name: system.name, blurb: system.blurb, tier: "", zone: system.zone, kind: "system", grain: "system", parentId: "", shape: "service", what: system.what, why: system.why, notes: system.links.map(linkNote) },
-    ...level.components.map((part) => partNode(part, "component", systemId)),
+    { id: systemId, step: "#0", name: system.name, blurb: system.blurb, tier: "", zone: system.zone, kind: "system", grain: "system", parentId: "", shape: "service", what: system.what, why: system.why, notes: system.links.map(linkNote) },
+    ...level.components.map((part) => partNode(part, "component", systemId, null)),
   ];
   return result(bindIds(design, nodes, level.connections));
 }
@@ -94,7 +97,9 @@ export function topResult(design, level) {
 export function partsResult(design, node, level) {
   const kind = node.kind === "system" ? "component" : "module";
   const prefixed = new Map(level.parts.map((part) => [part.id, `${node.id}-${part.id}`]));
-  const nodes = level.parts.map((part) => partNode({ ...part, id: prefixed.get(part.id) }, kind, node.id));
+  // The system's parts are the top level (#N); anything else's parts nest under its label.
+  const parentStep = node.parentId ? node.step || null : null;
+  const nodes = level.parts.map((part) => partNode({ ...part, id: prefixed.get(part.id) }, kind, node.id, parentStep));
   const connections = level.connections.map((c) => ({ ...c, from: prefixed.get(c.from) || c.from, to: prefixed.get(c.to) || c.to }));
   return result(bindIds(design, nodes, connections));
 }

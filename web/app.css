@@ -92,6 +92,7 @@ kbd { border: 1px solid var(--line); border-bottom-width: 2px; font-size: 11px; 
 .node:hover .box, .node.is-lit .box { stroke: #8b93b8; stroke-width: 1.75; }
 .node .label { fill: var(--ink); font-size: 16px; font-weight: 600; dominant-baseline: central; pointer-events: none; letter-spacing: -0.005em; }
 .node .blurb { fill: var(--muted); font-size: 13px; dominant-baseline: central; pointer-events: none; }
+.node .step-badge { fill: var(--muted); font-size: 10px; font-weight: 700; font-variant-numeric: tabular-nums; pointer-events: none; }
 .lod-tiny .node .blurb, .lod-tiny .node .head-blurb { display: none; }
 
 .node.shape-gateway .box { fill: #f2f7ff; stroke: #8fb0e3; }

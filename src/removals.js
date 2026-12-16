@@ -8,7 +8,8 @@
  *
  * A removal is a focus decision: the code is still there, its job was folded into
  * `ownerId`. `before` holds every node and connection the removal changed, as they
- * were; `after` names the connections it added or rewrote, so undo can take them back.
+ * were, and `before.steps` every flow step label (saving closes the removed box's gap);
+ * `after` names the connections it added or rewrote, so undo can take them back.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -101,8 +102,11 @@ export function restoreRemoval(design, record) {
   const beforeNodes = new Map(record.before.nodes.map((n) => [n.id, n]));
   const beforeConnections = new Map(record.before.connections.map((c) => [c.id, c]));
   const added = new Set(record.after.connectionIds);
+  const steps = record.before.steps || {};
   const nodes = design.nodes.map((n) => beforeNodes.get(n.id) || n);
   for (const n of record.before.nodes) if (!design.nodes.some((m) => m.id === n.id)) nodes.push(n);
+  // The flow numbering as it was before the removal closed its gap.
+  for (const [i, n] of nodes.entries()) if (steps[n.id] && n.step !== steps[n.id]) nodes[i] = { ...n, step: steps[n.id] };
   const connections = design.connections.filter((c) => !added.has(c.id) && !beforeConnections.has(c.id));
   connections.push(...record.before.connections);
   return { ...design, nodes, connections, updatedAt: new Date().toISOString() };

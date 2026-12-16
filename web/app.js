@@ -149,6 +149,10 @@
       label = textRows(lines.name, w / 2, start + 10, "label", 20, "middle") +
         textRows(lines.blurb, w / 2, start + lines.name.length * 20 + 4 + 8.5, "blurb", 17, "middle");
     }
+    if (node.step && node.kind !== "unmapped") {
+      var stepTop = node.shape === "store" || node.shape === "cache" ? 30 : 15;
+      badges += '<text class="step-badge" x="' + (w - (node.flagged ? 18 : 8)) + '" y="' + stepTop + '" text-anchor="end">' + esc(node.step) + "</text>";
+    }
     if (node.flagged && node.kind !== "unmapped") badges += '<g class="badge drift-badge" transform="translate(' + (w - 4) + ',4)"><circle r="9"/><text y="0.5">!</text></g>';
     if (node.collapsed) badges += '<g class="badge more-badge" transform="translate(' + w / 2 + "," + h + ')"><rect x="-18" y="-9" width="36" height="18" rx="9"/><text y="0.5">+' + node.hidden + "</text></g>";
     else if (node.notes && node.notes.length && !node.header && node.kind !== "system") badges += '<g class="badge notes-badge" transform="translate(4,4)"><circle r="7"/><text y="0.5">i</text></g>';
