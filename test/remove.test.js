@@ -65,7 +65,11 @@ test("A -> X -> B: removing X gives A -> B with the new label, X's links on its 
   assert.equal(server.what, "Serves each request and records a span for it");
   const links = server.notes.join(" ");
   for (const link of ["src/server.py:1-80", "src/trace.py:1-40", "src/trace_cfg.py:3-9", "src/export.py:1-30", "src/spans.py:1-12"]) assert.ok(links.includes(link), `${link} on the owner`);
-  for (const id of ["app", "a", "c"]) assert.deepEqual(design.nodes.find((n) => n.id === id), before.nodes.find((n) => n.id === id), `${id} unchanged`);
+  // Nothing else changes but the flow numbering, which closes the removed box's gap.
+  assert.deepEqual(before.nodes.map((n) => `${n.id}${n.step}`), ["app#0", "a#1", "x#2", "xm#2.1", "xs#2.2", "b#3", "c#4"]);
+  assert.deepEqual(design.nodes.map((n) => `${n.id}${n.step}`), ["app#0", "a#1", "b#2", "c#3"]);
+  const unnumbered = ({ step, ...rest }) => rest;
+  for (const id of ["app", "a", "c"]) assert.deepEqual(unnumbered(design.nodes.find((n) => n.id === id)), unnumbered(before.nodes.find((n) => n.id === id)), `${id} unchanged`);
   assert.deepEqual(design.connections.find((c) => c.id === "cb"), before.connections.find((c) => c.id === "cb"));
   assert.equal(record.ownerName, "Server");
   assert.deepEqual(loadRemovals(root).removed.map((r) => [r.id, r.ownerId]), [["x", "b"]]);

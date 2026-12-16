@@ -162,3 +162,23 @@ test("releasing an unmapped card removes only its saved spot", () => {
   assert.deepEqual(released.design.unmappedPositions, [{ id: "unmapped-b", x: 7, y: 8 }]);
   assert.equal(releaseNode(released.design, "unmapped-a").changed, false);
 });
+
+test("every saved design is numbered along its flow, and a step a result carries wins on merge", () => {
+  const root = tempProject();
+  const stored = applyDesign(emptyDesign(), ledgerResult, "module").design;
+  saveDesign(root, stored);
+  const loaded = loadDesign(root);
+  assert.ok(loaded.nodes.every((n) => /^#\d+(\.\d+)*$/.test(n.step)), JSON.stringify(loaded.nodes.map((n) => n.step)));
+  const system = loaded.nodes.find((n) => n.kind === "system");
+  assert.equal(system.step, "#0");
+  const components = loaded.nodes.filter((n) => n.parentId === system.id);
+  assert.deepEqual(components.map((n) => n.step), components.map((_, i) => `#${i + 1}`));
+  // A result that reorders the components moves their steps, and canvasModel serves them.
+  const last = components.at(-1);
+  const reordered = applyDesign(loaded, { ...ledgerResult, nodes: [{ ...ledgerResult.nodes.find((n) => n.name === last.name || n.id === last.id) || {}, step: "#0" }].filter((n) => n.name) }, "module");
+  saveDesign(root, reordered.design);
+  const again = loadDesign(root);
+  const moved = again.nodes.find((n) => n.id === last.id);
+  assert.equal(moved.step, "#1");
+  assert.equal(canvasModel(again, "module").nodes.find((n) => n.id === last.id).step, "#1");
+});
