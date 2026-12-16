@@ -3,7 +3,7 @@
  * already exists when Smartypants is turned on.
  *
  *   explainer.top()   entry points + infrastructure ─> one call ─> system, components, connections
- *   topResult         ─> applyDesign ─> design.json (seeded)
+ *   topResult         ─> applyDesign ─> replaceStale (old top-level parts the answer replaced leave) ─> design.json (seeded)
  *
  * Only the top level: every part below it is drawn when someone goes deeper on
  * it (pipeline's deeper event). Running catch-up again on unchanged code reuses
@@ -15,6 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { topResult } from "./explain-design.js";
 import { loadRemovals, withoutRemoved } from "./removals.js";
+import { replaceStale } from "./replace-stale.js";
 import { applyDesign, loadDesign, markSeeded, saveDesign, DESIGN_DIR } from "./model.js";
 
 export const CATCHUP_FILE = "catchup.json";
@@ -68,17 +69,19 @@ export async function runCatchup({ root, explainer, auto = false }) {
     throw error;
   }
   const fresh = loadDesign(root);
-  const applied = applyDesign(fresh, withoutRemoved(topResult(fresh, level), removed), "module");
-  let design = markSeeded(applied.design).design;
+  const result = withoutRemoved(topResult(fresh, level), removed);
+  const applied = applyDesign(fresh, result, "module");
+  const { design: current, dropped } = replaceStale(applied.design, result);
+  let design = markSeeded(current).design;
   if (auto) design = { ...design, level: design.level || "component" };
-  const changed = applied.changed || !fresh.seeded || design.level !== fresh.level;
+  const changed = applied.changed || dropped.length > 0 || !fresh.seeded || design.level !== fresh.level;
   if (changed) saveDesign(root, design);
   const cost = level.cached ? 0 : level.usage?.cost || 0;
   const state = saveCatchup(root, {
     state: "done",
-    message: `Drew ${level.system.name} and ${level.components.length} parts from ${level.read.files.length} entry and infrastructure files${level.cached ? " (unchanged code: reused)" : ""}`,
+    message: `Drew ${level.system.name} and ${level.components.length} parts from ${level.read.files.length} entry and infrastructure files${level.cached ? " (unchanged code: reused)" : ""}${dropped.length ? `; replaced ${dropped.length} old part${dropped.length === 1 ? "" : "s"}` : ""}`,
     finishedAt: new Date().toISOString(), seconds: Math.round((Date.now() - started) / 1000),
-    cost, calls: level.cached ? 0 : 1, cached: level.cached, files: level.read.files, key: level.key,
+    cost, calls: level.cached ? 0 : 1, cached: level.cached, files: level.read.files, key: level.key, replaced: dropped,
   });
   return { design: loadDesign(root), changed, state, level };
 }
