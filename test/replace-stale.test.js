@@ -106,3 +106,48 @@ test("a box the user removed stays out after the catch-up that replaces its old 
   assert.deepEqual(top.map((n) => n.step).sort(), ["#1", "#2", "#3"]);
   assert.ok(top.some((n) => n.name === "Sync Service"));
 });
+
+const tied = (staleName, children, freshA = "Alpha", freshB = "Beta") => ({
+  nodes: [
+    box("app", "App", "system", null, ["src/app.py:1-9"]),
+    box("old", staleName, "component", "app", ["src/shared.py:10-20"]),
+    ...children.map((c) => box(c, `Inside ${c}`, "module", "old", ["src/shared.py:12-14"])),
+    box("a", freshA, "component", "app", ["src/shared.py:1-5"]),
+    box("b", freshB, "component", "app", ["src/shared.py:30-40"]),
+  ],
+  connections: [flow("c1", "old", "a", "work")],
+});
+const tiedResult = { nodes: [{ id: "app", kind: "system" }, { id: "a", kind: "component" }, { id: "b", kind: "component" }] };
+
+test("a file-count tie goes to the new part whose lines overlap the old part's; the children move there", () => {
+  const design = tied("Old", ["m1", "m2"]);
+  design.nodes.find((n) => n.id === "b").notes = ["src/shared.py:15-40"];
+  const { design: next, dropped } = replaceStale(design, tiedResult);
+  assert.deepEqual(dropped, [{ id: "old", name: "Old", replacedBy: "Beta" }]);
+  assert.deepEqual(next.nodes.filter((n) => n.kind === "module").map((n) => `${n.id}<${n.parentId}`), ["m1<b", "m2<b"]);
+  assert.deepEqual(next.connections.map((c) => `${c.fromId}>${c.toId}`), ["b>a"]);
+});
+
+test("with no line overlap the tie goes to the more similar name, then the step closest to the old one", () => {
+  assert.equal(replaceStale(tied("Beta Store", ["m1"]), tiedResult).dropped[0].replacedBy, "Beta");
+  const design = tied("Old", ["m1"]);
+  design.nodes.find((n) => n.id === "old").step = "#5";
+  design.nodes.find((n) => n.id === "a").step = "#2";
+  design.nodes.find((n) => n.id === "b").step = "#6";
+  assert.equal(replaceStale(design, tiedResult).dropped[0].replacedBy, "Beta");
+});
+
+test("a tie nothing breaks keeps the old part and the parts drilled into under it", () => {
+  const design = tied("Old", ["m1", "m2"]);
+  const { design: next, dropped } = replaceStale(design, tiedResult);
+  assert.deepEqual(dropped, []);
+  assert.equal(next, design);
+  assert.deepEqual(next.nodes.filter((n) => n.parentId === "old").map((n) => n.id), ["m1", "m2"]);
+});
+
+test("a tie nothing breaks drops an old part with nothing inside, with its arrows", () => {
+  const { design: next, dropped } = replaceStale(tied("Old", []), tiedResult);
+  assert.deepEqual(dropped, [{ id: "old", name: "Old", replacedBy: null }]);
+  assert.deepEqual(next.nodes.map((n) => n.id), ["app", "a", "b"]);
+  assert.deepEqual(next.connections, []);
+});
