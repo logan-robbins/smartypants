@@ -11,6 +11,7 @@
  * citations into file:line links and rejects any that leave a block.
  */
 import { createHash } from "node:crypto";
+import { fileEdges, packageMap, renderFileEdges, renderPackageMap } from "./explain-packages.js";
 
 /** A whole file is shown when it fits; past this it is shown as its head and an outline. */
 export const FILE_CHARS = 60000;
@@ -53,14 +54,15 @@ function collector(snapshot) {
   let used = 0;
   return {
     blocks,
-    add({ file, startLine, endLine, symbol = null, label, text }) {
+    /** listed: a location-only block the package map names by ref instead of a block of its own. */
+    add({ file, startLine, endLine, symbol = null, label, text, listed = false }) {
       const key = `${file}:${startLine}:${endLine}`;
       if (seen.has(key)) return;
       seen.add(key);
       linesOf(snapshot, file);
       const fits = text != null && used + text.length <= EVIDENCE_CHARS;
       if (fits) used += text.length;
-      blocks.push({ ref: `R${blocks.length + 1}`, file, startLine, endLine, ...(symbol ? { symbol } : {}), label, text: fits ? text : null });
+      blocks.push({ ref: `R${blocks.length + 1}`, file, startLine, endLine, ...(symbol ? { symbol } : {}), label, text: fits ? text : null, ...(listed ? { listed: true } : {}) });
     },
   };
 }
@@ -98,17 +100,29 @@ export function entryFiles(snapshot, semantic) {
   return [...files].sort();
 }
 
-/** The up-front evidence: entry points and infrastructure, never a module behind them. */
+const wholeFile = (snapshot, file) => ({ file, startLine: 1, endLine: linesOf(snapshot, file).length });
+
+/** The ref of the block spanning a whole file, or null. */
+function wholeRef(snapshot, blocks) {
+  return (file) => blocks.find((b) => b.file === file && b.startLine === 1 && b.endLine === linesOf(snapshot, file).length)?.ref || null;
+}
+
+/**
+ * The up-front evidence: entry points and infrastructure as code, and the package
+ * map (names, sizes, edges) of everything behind them, whose files are citable
+ * by ref but never shown.
+ */
 export function topEvidence(snapshot, semantic, scope) {
   const c = collector(snapshot);
-  for (const file of entryFiles(snapshot, semantic)) {
-    addSpan(c, snapshot, semantic, { file, startLine: 1, endLine: linesOf(snapshot, file).length }, `entry point ${file}`);
-  }
-  for (const file of scope.infra.filter((f) => snapshot.files.has(f))) {
-    addSpan(c, snapshot, semantic, { file, startLine: 1, endLine: linesOf(snapshot, file).length }, `infrastructure ${file}`);
-  }
+  const entries = entryFiles(snapshot, semantic);
+  for (const file of entries) addSpan(c, snapshot, semantic, wholeFile(snapshot, file), `entry point ${file}`);
+  for (const file of scope.infra.filter((f) => snapshot.files.has(f))) addSpan(c, snapshot, semantic, wholeFile(snapshot, file), `infrastructure ${file}`);
   if (!c.blocks.length) throw new Error("no entry points or infrastructure found in the explainer's scope (check include in smartypants.config.json)");
-  return { blocks: c.blocks };
+  const packages = packageMap(snapshot, semantic, scope, entries);
+  for (const pkg of packages) {
+    for (const file of pkg.files) c.add({ ...wholeFile(snapshot, file), label: `${pkg.name.endsWith("/") ? `package ${pkg.name}` : "module"} file ${file}`, text: null, listed: true });
+  }
+  return { blocks: c.blocks, map: renderPackageMap(packages, wholeRef(snapshot, c.blocks)) };
 }
 
 const SOURCE_FILE = /\.(py|pyi|js|jsx|mjs|cjs|ts|tsx|mts|cts|go|rs|java|kt|kts|cs|rb|php|swift|scala)$/;
@@ -171,19 +185,50 @@ function namedOrDelegated(snapshot, semantic, links, symbols) {
   return found;
 }
 
+const PACKAGE_HEAD_CHARS = 2000;
+const PACKAGE_NAMES = 10;
+
+const isWhole = (snapshot, link) => link.startLine === 1 && link.endLine === linesOf(snapshot, link.file).length;
+
+/** The directory packages a node links to by whole file: a component drawn from the package map. */
+function openedPackages(snapshot, packages, links) {
+  return packages.filter((pkg) => pkg.name.endsWith("/") && links.some((link) => pkg.files.includes(link.file) && isWhole(snapshot, link)));
+}
+
+/**
+ * Every file of an opened package, before anything outside it: its opening lines
+ * and the names it defines, so the modules along each path can be told apart;
+ * the whole file is read when its module is opened.
+ */
+function addPackage(c, snapshot, semantic, symbols, pkg) {
+  for (const file of pkg.files) {
+    const lines = linesOf(snapshot, file);
+    const defined = (semantic?.symbols || []).filter((s) => s.file === file && (s.kind === "function" || s.kind === "class") && !s.name.startsWith("<") && symbols.get(s.parent)?.kind === "module").map((s) => s.name);
+    const names = defined.length ? `; defines ${defined.slice(0, PACKAGE_NAMES).join(", ")}${defined.length > PACKAGE_NAMES ? ` and ${defined.length - PACKAGE_NAMES} more` : ""}` : "";
+    c.add({ ...wholeFile(snapshot, file), label: `package ${pkg.name} file ${file} (its opening lines${names})`, text: head(lines, 1, lines.length, PACKAGE_HEAD_CHARS) });
+  }
+}
+
 /**
  * Evidence for opening a node: the spans it links to, the definitions their prose
  * names (so a step described by instructions still reaches the code behind them),
  * then what all of those call, reference and import.
+ * With `packages` (a component's open), a whole-file link into a directory package
+ * opens that package: every file of it first, then the edges between its files,
+ * then what the package calls, references and imports outside itself.
  */
-export function nodeEvidence(snapshot, semantic, links) {
+export function nodeEvidence(snapshot, semantic, links, { packages = null } = {}) {
   if (!Array.isArray(links) || !links.length) throw new Error("a node needs at least one source link to open");
   const c = collector(snapshot);
-  for (const link of links) {
+  const symbols = new Map((semantic?.symbols || []).map((s) => [s.id, s]));
+  const opened = packages ? openedPackages(snapshot, packages, links) : [];
+  const inOpened = (link) => opened.some((pkg) => pkg.files.includes(link.file) && isWhole(snapshot, link));
+  for (const pkg of opened) addPackage(c, snapshot, semantic, symbols, pkg);
+  const spans = links.filter((link) => !inOpened(link));
+  for (const link of spans) {
     addSpan(c, snapshot, semantic, link, link.symbol ? `linked ${link.symbol}` : `linked ${link.file}`, link.symbol || null);
   }
-  const symbols = new Map((semantic?.symbols || []).map((s) => [s.id, s]));
-  const named = namedOrDelegated(snapshot, semantic, links, symbols);
+  const named = namedOrDelegated(snapshot, semantic, spans, symbols);
   for (const { symbol, why } of named) {
     const lines = linesOf(snapshot, symbol.file);
     const text = numbered(lines, symbol.startLine, symbol.endLine);
@@ -191,7 +236,7 @@ export function nodeEvidence(snapshot, semantic, links) {
     const name = owner?.kind === "class" ? `${owner.name}.${symbol.name}` : symbol.name;
     c.add({ file: symbol.file, startLine: symbol.startLine, endLine: symbol.endLine, symbol: symbol.name, label: `${symbol.kind} ${name} (${why})`, text: text.length <= FILE_CHARS ? text : head(lines, symbol.startLine, symbol.endLine) });
   }
-  const seeds = [...links, ...named.map(({ symbol }) => symbol)];
+  const seeds = [...links, ...opened.flatMap((pkg) => pkg.files.map((file) => wholeFile(snapshot, file))), ...named.map(({ symbol }) => symbol)];
   const read = (semantic?.symbols || []).filter((s) => seeds.some((seed) => overlaps(s, seed))).map((s) => s.id);
   const readSet = new Set(read);
   const counts = new Map();
@@ -216,17 +261,21 @@ export function nodeEvidence(snapshot, semantic, links) {
     const name = target.name.startsWith("<") ? `statement at ${target.file}:${target.startLine}` : `${target.kind} ${target.name}`;
     c.add({ file: target.file, startLine: target.startLine, endLine: target.endLine, symbol: target.name.startsWith("<") ? null : target.name, label: `${name} (${how} from linked code)`, text: text.length <= TARGET_CHARS ? text : head(lines, target.startLine, target.endLine) });
   }
-  return { blocks: c.blocks };
+  return opened.length ? { blocks: c.blocks, map: opened.map((pkg) => renderFileEdges(pkg, fileEdges(semantic, pkg.files))).join("\n\n") } : { blocks: c.blocks };
 }
 
-/** The evidence as prompt text: each block with its ref and location; blocks past the budget by location only. */
+/**
+ * The evidence as prompt text: each block with its ref and location (blocks past
+ * the budget by location only), then the map, which names the listed blocks by ref.
+ */
 export function renderEvidence(evidence) {
-  return evidence.blocks.map((b) => `[${b.ref}] ${b.file}:${b.startLine}-${b.endLine} ${b.label}\n${b.text == null ? "(not shown: cite by ref; it is read when this part is opened)" : b.text}`).join("\n\n");
+  const blocks = evidence.blocks.filter((b) => !b.listed).map((b) => `[${b.ref}] ${b.file}:${b.startLine}-${b.endLine} ${b.label}\n${b.text == null ? "(not shown: cite by ref; it is read when this part is opened)" : b.text}`);
+  return [...blocks, ...(evidence.map ? [evidence.map] : [])].join("\n\n");
 }
 
 /** Content hash of what a call reads: the same evidence gives the same key. */
 export function evidenceHash(evidence) {
-  return createHash("sha256").update(JSON.stringify(evidence.blocks.map((b) => [b.file, b.startLine, b.endLine, b.label, b.text]))).digest("hex");
+  return createHash("sha256").update(JSON.stringify([evidence.blocks.map((b) => [b.file, b.startLine, b.endLine, b.label, b.text]), evidence.map || null])).digest("hex");
 }
 
 /**

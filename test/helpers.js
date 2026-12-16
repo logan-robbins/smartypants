@@ -74,3 +74,10 @@ export function shopProject() {
   fs.cpSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "explain-shop"), root, { recursive: true });
   return root;
 }
+
+/** A copy of the explain-notes fixture: a CLI entry over an internal engine package and a store package, with a test file. */
+export function notesProject() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "smartypants-explain-"));
+  fs.cpSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "explain-notes"), root, { recursive: true });
+  return root;
+}
