@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { entryFiles, evidenceHash, nodeEvidence, renderEvidence, resolveLinks, topEvidence } from "../src/explain-evidence.js";
+import { packageMap } from "../src/explain-packages.js";
 import { loadExplainSource } from "../src/explain-scope.js";
 import { notesProject, shopProject } from "./helpers.js";
 
@@ -42,6 +43,33 @@ test("the top level maps the packages behind the entry point by name and edge, n
   assert.equal(text.includes(`[${ingest.ref}] src/notes/engine/ingest.py:1-`), false, "listed files have no block of their own");
   for (const marker of ["INGEST_ENGINE_MARKER", "STORE_FILE_MARKER", "def extract_claims", "MAX_NOTE = 200"]) assert.equal(text.includes(marker), false, marker);
   assert.deepEqual(resolveLinks(evidence, [{ ref: ingest.ref, startLine: 0, endLine: 0 }]), [{ file: "src/notes/engine/ingest.py", startLine: 1, endLine: 16 }]);
+});
+
+test("a component linked to a package file opens the whole package before anything outside it", () => {
+  const { scope, snapshot, semantic } = loadExplainSource(notesProject());
+  const packages = packageMap(snapshot, semantic, scope, entryFiles(snapshot, semantic));
+  const evidence = nodeEvidence(snapshot, semantic, [{ file: "src/notes/engine/ingest.py", startLine: 1, endLine: 16 }], { packages });
+  const own = ["src/notes/engine/__init__.py", "src/notes/engine/ingest.py", "src/notes/engine/read.py"];
+  assert.deepEqual(evidence.blocks.slice(0, 3).map((b) => b.file), own, "the package's own files come first");
+  assert.equal(evidence.blocks.slice(3).some((b) => own.includes(b.file)), false);
+  assert.match(evidence.blocks[1].label, /^package engine\/ file src\/notes\/engine\/ingest\.py \(its opening lines; defines extract_claims, remember\)$/);
+  assert.equal(evidence.blocks.slice(3).some((b) => b.file === "src/notes/store/files.py"), true, "then what the package calls outside itself");
+  const text = renderEvidence(evidence);
+  assert.match(text, /def recall\(query\):/, "an unlinked file of the package is read");
+  assert.match(text, /Inside package engine\/ \(3 files\)/);
+  assert.match(text, /- engine\/__init__\.py uses engine\/read\.py/);
+  assert.ok(text.indexOf("Inside package engine/") > text.lastIndexOf("[R"), "the file edges follow the blocks");
+});
+
+test("a narrow link, or a module's open, never opens the package around it", () => {
+  const { scope, snapshot, semantic } = loadExplainSource(notesProject());
+  const packages = packageMap(snapshot, semantic, scope, entryFiles(snapshot, semantic));
+  const narrow = nodeEvidence(snapshot, semantic, [{ file: "src/notes/engine/ingest.py", startLine: 10, endLine: 15 }], { packages });
+  assert.equal(narrow.blocks.some((b) => b.file === "src/notes/engine/read.py"), false);
+  assert.equal(narrow.map, undefined);
+  const module = nodeEvidence(snapshot, semantic, [{ file: "src/notes/engine/ingest.py", startLine: 1, endLine: 16 }]);
+  assert.equal(module.blocks.some((b) => b.file === "src/notes/engine/read.py"), false);
+  assert.equal(module.blocks[0].text.includes("INGEST_ENGINE_MARKER"), true, "a module reads its whole file");
 });
 
 test("opening a node follows calls and imports out of the code it links to", () => {

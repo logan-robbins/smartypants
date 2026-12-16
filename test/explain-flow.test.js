@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { runCatchup } from "../src/catchup.js";
+import { runDeeper } from "../src/deeper.js";
+import { loadDesign } from "../src/model.js";
 import { createExplainer, EXPLAIN_INSTRUCTIONS, MAX_COMPONENTS, TOP_SCHEMA } from "../src/explain.js";
 import { noteLinks } from "../src/explain-design.js";
 import { notesProject } from "./helpers.js";
@@ -87,6 +89,22 @@ test("catch-up draws the internal package as a top-level service component linke
   assert.deepEqual(noteLinks(engine.notes).map((l) => l.file), ["src/notes/engine/ingest.py", "src/notes/engine/read.py"]);
   const labels = design.connections.map((c) => c.label).sort();
   assert.deepEqual(labels, ["extracted claims", "note text"]);
+});
+
+test("going deeper on the package component draws its modules from every file of the package", async () => {
+  const root = notesProject();
+  const model = notesModel();
+  const explainer = createExplainer(root, { call: model.call });
+  await runCatchup({ root, explainer });
+  const engine = loadDesign(root).nodes.find((n) => n.name === "Note Engine");
+  const { design } = await runDeeper({ root, nodeId: engine.id, explainer });
+  const { prompt } = model.prompts.at(-1);
+  assert.match(prompt, /package engine\/ file src\/notes\/engine\/__init__\.py/);
+  assert.match(prompt, /Inside package engine\//);
+  assert.match(prompt, /def recall\(query\):/);
+  const modules = design.nodes.filter((n) => n.parentId === engine.id);
+  assert.deepEqual(modules.map((n) => [n.name, n.kind, noteLinks(n.notes).map((l) => l.file)]), [["Note Intake", "module", ["src/notes/engine/ingest.py"]], ["Claim Finder", "module", ["src/notes/engine/read.py"]]]);
+  assert.equal(design.connections.some((c) => c.label === "note text" && c.toId === modules[0].id), true);
 });
 
 test("the top prompt holds the package map's names and edges and no code behind the entry point", async () => {
