@@ -389,6 +389,8 @@
     var drag = null;
     var held = {};
     var trail = SmartypantsHistory.createHistory();
+    var removals = [];
+    var removalAt = null;
     var saving = 0;
     var lastPayload = "";
     var knownIds = null;
@@ -619,6 +621,7 @@
     }
 
     function undoOrRedo(verb) {
+      if (verb === "undo" && undoRemoval()) return;
       var step = verb === "undo" ? trail.undo() : trail.redo();
       if (!step) return flash("Nothing to " + verb);
       step.moves.forEach(function (move) { setSpot(move.id, move.spot); });
@@ -794,11 +797,17 @@
       levelLabel.textContent = next.level ? "level " + next.level : next.floor ? String(next.floor) : "";
       busy.hidden = !next.busy;
       var status = next.catchup;
-      busy.textContent = status && status.state === "running" ? (status.message || "catching up from code…") : "thinking…";
+      var removal = next.removal;
+      busy.textContent = status && status.state === "running" ? (status.message || "catching up from code…") : removal && removal.state === "running" ? removal.message : "thinking…";
       if (status && status.state === "failed" && !render.warned) {
         render.warned = true;
         flash(status.message || "Catch-up failed");
       }
+      if (removal && removal.state !== "running" && removal.at !== removalAt) {
+        if (removalAt !== null) flash(removal.message);
+        if (removal.state === "failed") removals = removals.filter(function (item) { return item.id !== removal.id; });
+        removalAt = removal.at;
+      } else if (!removal) removalAt = "";
       rebuild();
       if (!fitted && scene.nodes.length) {
         fit();
@@ -943,7 +952,9 @@
       html += '<div class="actions">' +
         (node.kind !== "unmapped" ? '<button id="go-deeper" class="primary" title="Ask for the next level of detail (D)">Go deeper</button>' : "") +
         (children.length ? '<button id="toggle-collapse">' + (isCollapsed ? "Expand" : "Collapse") + "</button>" : "") +
-        '<button id="center-node">Center</button></div>';
+        '<button id="center-node">Center</button>' +
+        (node.kind !== "unmapped" && node.kind !== "system" ? '<button id="remove-node" title="Fold this box into its neighbours (Delete)">Remove</button>' : "") +
+        "</div>";
       var scroll = quiet ? panel.scrollTop : 0;
       panelBody.innerHTML = html;
       var wasHidden = panel.hidden;
@@ -987,6 +998,33 @@
       api("/deeper", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: id }) }).catch(function () {
         flash("Could not reach the server");
       });
+    }
+
+    /** The server folds the box into its neighbours (one model call); Cmd+Z right after brings it back. */
+    function removeNode(id) {
+      var node = sourceById(id);
+      if (!node || node.kind === "system" || node.kind === "unmapped") return;
+      busy.hidden = false;
+      flash("Removing " + node.name + "…");
+      closePanel();
+      removals.push({ id: id, name: node.name, after: trail.size().undo });
+      api("/remove", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: id }) }).catch(function () {
+        removals.pop();
+        flash("Could not reach the server");
+      });
+    }
+
+    /** Undo of the latest removal, when no card has moved since it. */
+    function undoRemoval() {
+      var last = removals[removals.length - 1];
+      if (!last || trail.size().undo > last.after) return false;
+      removals.pop();
+      busy.hidden = false;
+      flash("Bringing back " + last.name + "…");
+      api("/restore", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: last.id }) }).catch(function () {
+        flash("Could not reach the server");
+      });
+      return true;
     }
 
     function toggleCollapse(id) {
@@ -1282,6 +1320,7 @@
       if (target.id === "panel-close") return closePanel();
       if (target.id === "go-deeper" && selected) return goDeeper(selected);
       if (target.id === "toggle-collapse" && selected) return toggleCollapse(selected);
+      if (target.id === "remove-node" && selected) return removeNode(selected);
       if (target.id === "center-node" && selected) {
         var node = nodeById(selected);
         if (node) centerOn(node);
@@ -1383,6 +1422,7 @@
       if (event.key === "i" || event.key === "I") return showIntent();
       if (event.key === "l" || event.key === "L") return setLayout(layoutMode === "flow" ? "tiers" : "flow");
       if (event.key === "d" && selected) return goDeeper(selected);
+      if ((event.key === "Delete" || event.key === "Backspace") && selected) { event.preventDefault(); return removeNode(selected); }
       var step = 60 / camera.scale;
       if (event.key === "ArrowLeft") { camera.x -= step; applyCamera(); }
       if (event.key === "ArrowRight") { camera.x += step; applyCamera(); }

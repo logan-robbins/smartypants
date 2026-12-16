@@ -14,6 +14,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { topResult } from "./explain-design.js";
+import { loadRemovals, withoutRemoved } from "./removals.js";
 import { applyDesign, loadDesign, markSeeded, saveDesign, DESIGN_DIR } from "./model.js";
 
 export const CATCHUP_FILE = "catchup.json";
@@ -56,17 +57,18 @@ export function catchupOwnsSeed(root) {
  */
 export async function runCatchup({ root, explainer, auto = false }) {
   const started = Date.now();
+  const { removed } = loadRemovals(root);
   saveCatchup(root, { state: "running", message: "Reading the entry points and infrastructure", startedAt: new Date().toISOString(), error: null }, { replace: true });
   let level;
   try {
-    level = await explainer.top();
+    level = await explainer.top({ removed: removed.filter((r) => r.kind === "component") });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     saveCatchup(root, { state: "failed", error: message, message: `Catch-up failed: ${message}`, seconds: Math.round((Date.now() - started) / 1000) });
     throw error;
   }
   const fresh = loadDesign(root);
-  const applied = applyDesign(fresh, topResult(fresh, level), "module");
+  const applied = applyDesign(fresh, withoutRemoved(topResult(fresh, level), removed), "module");
   let design = markSeeded(applied.design).design;
   if (auto) design = { ...design, level: design.level || "component" };
   const changed = applied.changed || !fresh.seeded || design.level !== fresh.level;

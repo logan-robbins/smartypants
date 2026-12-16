@@ -125,3 +125,76 @@ test("the canvas buttons: POST /catchup draws the top level, POST /deeper draws 
     child.kill("SIGTERM");
   }
 });
+
+test("the Remove button: POST /remove folds a box into its owner in one call, POST /restore brings it back with none", async () => {
+  const root = shopProject();
+  fs.writeFileSync(path.join(root, "smartypants.config.json"), JSON.stringify({ flavor: "claude", depth: "module", include: ["src/shop"] }));
+  const fake = fakeExplainClaude();
+  const { port, child } = await startServer(root, { SMARTYPANTS_CLAUDE_BIN: fake.bin });
+  const base = `http://127.0.0.1:${port}`;
+  const post = (route, body) => fetch(`${base}${route}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const settled = async () => {
+    for (let i = 0; i < 200; i++) {
+      const model = await (await fetch(`${base}/design.json`)).json();
+      if (!model.busy) return model;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error("the canvas stayed busy");
+  };
+  try {
+    assert.equal((await fetch(`${base}/catchup`, { method: "POST" })).status, 202);
+    const top = await settled();
+    assert.equal((await post("/remove", {})).status, 400);
+    assert.equal((await post("/remove", { id: "terminal" })).status, 202);
+    const removed = await settled();
+    assert.equal(removed.removal.state, "done", removed.removal.error);
+    assert.equal(removed.removal.message, "Removed Terminal Command; its job is now part of Shop");
+    assert.deepEqual(removed.nodes.map((n) => n.id), ["shop", "orders", "deploy"]);
+    assert.ok(!removed.connections.some((c) => c.fromId === "terminal" || c.toId === "terminal"));
+    const shop = removed.nodes.find((n) => n.id === "shop");
+    assert.equal(shop.what, "Takes orders typed at the terminal");
+    assert.ok(shop.notes.join(" ").includes("src/shop/cli.py:7-11"), "the removed box's code link is on its owner");
+    assert.equal(fake.calls().length, 2, "one call for the removal");
+    assert.match(fake.calls()[1].input, /Removed box:\nterminal \| Terminal Command/);
+
+    assert.equal((await post("/restore", {})).status, 202);
+    const back = await settled();
+    assert.equal(back.removal.message, "Brought back Terminal Command");
+    assert.deepEqual(back.nodes.map((n) => [n.id, n.what, n.notes]).sort(), top.nodes.map((n) => [n.id, n.what, n.notes]).sort());
+    assert.deepEqual(back.connections, top.connections);
+    assert.equal(fake.calls().length, 2, "undo makes no call");
+  } finally {
+    child.kill("SIGTERM");
+  }
+});
+
+test("a removal is sticky: a later catch-up is told about it and never draws the box again", async () => {
+  const root = shopProject();
+  fs.writeFileSync(path.join(root, "smartypants.config.json"), JSON.stringify({ flavor: "claude", depth: "module", include: ["src/shop"] }));
+  const fake = fakeExplainClaude();
+  const { port, child } = await startServer(root, { SMARTYPANTS_CLAUDE_BIN: fake.bin });
+  const base = `http://127.0.0.1:${port}`;
+  const settled = async () => {
+    for (let i = 0; i < 200; i++) {
+      const model = await (await fetch(`${base}/design.json`)).json();
+      if (!model.busy) return model;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error("the canvas stayed busy");
+  };
+  try {
+    await fetch(`${base}/catchup`, { method: "POST" });
+    await settled();
+    await fetch(`${base}/remove`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: "terminal" }) });
+    assert.equal((await settled()).removal.state, "done");
+    await fetch(`${base}/catchup`, { method: "POST" });
+    const again = await settled();
+    assert.equal(again.catchup.state, "done");
+    assert.deepEqual(again.nodes.map((n) => n.id), ["shop", "orders", "deploy"], "the fake still answers Terminal Command; it is left out");
+    assert.ok(again.connections.every((c) => c.fromId !== "terminal" && c.toId !== "terminal"));
+    assert.equal(fake.calls().length, 3, "the removal changes the catch-up key, so the top level is asked again");
+    assert.match(fake.calls()[2].input, /- Terminal Command: folded into Shop/);
+  } finally {
+    child.kill("SIGTERM");
+  }
+});
