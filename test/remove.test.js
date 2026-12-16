@@ -170,3 +170,25 @@ test("the prompt carries the box, its neighbours' links, the reasoning steps and
   for (const text of ["Tracing", "src/trace.py:1-40", "src/server.py:1-80", "[ax]", "[xb]", "Span Export", "most natural owner", "Logging, folded into Server"]) assert.ok(prompt.includes(text), text);
   assert.ok(!prompt.includes("src/billing.py"), "an unrelated box's links stay out");
 });
+
+test("undo after a removal deep inside the flow puts back every step label exactly, siblings included", async () => {
+  const root = project();
+  // Remove Server (#3) into Tracing: Billing moves up to #3. Undo appends Server back last,
+  // so only the recorded labels can put it before Billing again.
+  const answerB = {
+    job: "Serves each traced request", ownerId: "x",
+    nodes: [{ ...node("x", "Tracing", "component", "app"), what: "Wraps each request in a span and serves it", why: "Tracing and serving change together", blurb: "Traces and serves requests", notes: [] }],
+    removeNodeIds: ["b"], connections: [{ id: "", fromId: "c", toId: "x", kind: "data", label: "invoices" }], removeConnectionIds: [],
+  };
+  const before = loadDesign(root);
+  const { design } = await runRemove({ root, nodeId: "b", call: fake(answerB).call });
+  assert.deepEqual(design.nodes.map((n) => `${n.id}${n.step}`), ["app#0", "a#1", "x#2", "xm#2.1", "xs#2.2", "c#3"]);
+  const restored = restoreLastRemoval({ root }).design;
+  assert.deepEqual(restored.nodes.map((n) => `${n.id}${n.step}`).sort(), before.nodes.map((n) => `${n.id}${n.step}`).sort());
+  assert.deepEqual(loadRemovals(root).removed, []);
+});
+
+test("the prompt shows each box's flow step", () => {
+  const prompt = removePrompt(removalContext(loadDesign(project()), "x"), []);
+  assert.match(prompt, /x \| Tracing \| component \| step #2/);
+});
