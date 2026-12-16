@@ -105,5 +105,5 @@ function trailOf(design, node) {
 function knownParts(design, node) {
   return design.nodes
     .filter((n) => n.id !== node.id && (n.kind === "system" || n.kind === "component" || n.parentId === node.id))
-    .map(({ id, name, kind }) => ({ id, name, kind }));
+    .map(({ id, name, kind, step }) => ({ id, name, kind, ...(step ? { step } : {}) }));
 }
