@@ -47,7 +47,12 @@ process.stdin.on("end", () => {
   const ref = (file) => (input.match(new RegExp("\\[(R\\d+)\\] " + file)) || [])[1];
   const whole = (r) => [{ ref: r, startLine: 0, endLine: 0 }];
   const part = (id, name, links, extra = {}) => ({ id, name, blurb: name, what: name + " does its one job", why: name + " changes on its own", tier: "service", zone: "", shape: "service", links, ...extra });
-  const answer = schema.properties.system
+  // A removal folds the box into its parent: "<id> | <name> | <kind> ... | inside <parent>" under "Removed box:".
+  const removed = (input.match(/Removed box:\n(\S+) \|[^\n]*\| inside (\S+)/) || []).slice(1);
+  const answer = schema.properties.ownerId
+    ? { job: "Takes the commands typed at the terminal", ownerId: removed[1], removeNodeIds: [removed[0]], connections: [], removeConnectionIds: [],
+        nodes: [{ id: removed[1], name: "", blurb: "Tea and cake shop run from the terminal", what: "Takes orders typed at the terminal", why: "One place that sells tea and cake", tier: "service", zone: "", kind: "system", grain: "system", parentId: "", shape: "service", notes: [] }] }
+    : schema.properties.system
     ? { system: { name: "Shop", blurb: "Tea and cake shop", what: "Takes orders from the terminal", why: "One place that sells tea and cake", zone: "", links: whole(ref("src/shop/cli.py")) },
         components: [
           part("terminal", "Terminal Command", [{ ref: ref("src/shop/cli.py"), startLine: 7, endLine: 11 }], { tier: "client", shape: "client" }),

@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { lookupConfig } from "../src/config.js";
 import { canvasModel, loadDesign, placeNode, releaseNode, saveDesign } from "../src/model.js";
 import { loadCatchup } from "../src/catchup.js";
+import { loadRemovals } from "../src/removals.js";
 import { loadIntent, renderIntent, intentTokens } from "../src/intent.js";
 import { toMermaid } from "../src/mermaid.js";
 import { handleHook } from "../src/pipeline.js";
@@ -80,11 +81,28 @@ function currentModel() {
 const JSON_TYPE = "application/json; charset=utf-8";
 let pending = 0;
 
+/** A canvas action on one part ({id}): queued like a hook event, answered 202 at once. */
+function queueTarget(req, res, type, { optional = false } = {}) {
+  readBody(req)
+    .then((raw) => {
+      const body = JSON.parse(raw || "{}");
+      const target = String(body.id || body.target || "").trim();
+      if (!target && !optional) throw new Error("missing target");
+      pending += 1;
+      submit({ type, target })
+        .catch((error) => console.error(`smartypants: ${error.message}`))
+        .finally(() => { pending -= 1; });
+      send(res, 202, JSON.stringify({ ok: true, target }), JSON_TYPE);
+    })
+    .catch(() => send(res, 400, `Bad ${type} request`, "text/plain; charset=utf-8"));
+}
+
 const server = http.createServer((req, res) => {
   const url = req.url || "/";
   if (url.startsWith("/design.json")) {
     const catchup = loadCatchup(projectRoot);
-    send(res, 200, JSON.stringify({ ...currentModel(), busy: pending > 0 || catchup?.state === "running", ...(catchup ? { catchup } : {}) }), JSON_TYPE);
+    const removal = loadRemovals(projectRoot).status;
+    send(res, 200, JSON.stringify({ ...currentModel(), busy: pending > 0 || catchup?.state === "running", ...(catchup ? { catchup } : {}), ...(removal ? { removal } : {}) }), JSON_TYPE);
     return;
   }
   if (url.startsWith("/design.mmd")) {
@@ -107,18 +125,16 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (req.method === "POST" && url.startsWith("/deeper")) {
-    readBody(req)
-      .then((raw) => {
-        const body = JSON.parse(raw || "{}");
-        const target = String(body.id || body.target || "").trim();
-        if (!target) throw new Error("missing target");
-        pending += 1;
-        submit({ type: "deeper", target })
-          .catch((error) => console.error(`smartypants: ${error.message}`))
-          .finally(() => { pending -= 1; });
-        send(res, 202, JSON.stringify({ ok: true, target }), JSON_TYPE);
-      })
-      .catch(() => send(res, 400, "Bad deeper request", "text/plain; charset=utf-8"));
+    queueTarget(req, res, "deeper");
+    return;
+  }
+  if (req.method === "POST" && url.startsWith("/remove")) {
+    queueTarget(req, res, "remove");
+    return;
+  }
+  // Undo of a removal; no id means the latest.
+  if (req.method === "POST" && url.startsWith("/restore")) {
+    queueTarget(req, res, "restore", { optional: true });
     return;
   }
   if (req.method === "POST" && url.startsWith("/positions")) {

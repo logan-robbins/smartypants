@@ -15,6 +15,8 @@ import { createChooser } from "./jev.js";
 import { loadLedger, projectSketch, seedPending } from "./ledger.js";
 import { applyDesign, canvasModel, loadDesign, markSeeded, saveDesign } from "./model.js";
 import { normalizeStdin } from "./normalize.js";
+import { saveRemovalStatus } from "./removals.js";
+import { restoreLastRemoval, runRemove } from "./remove.js";
 import { matchNode } from "./salience.js";
 import { recordTurn } from "./stats.js";
 import { TAXONOMY, floorRank } from "./taxonomy.js";
@@ -125,7 +127,7 @@ export async function handleHook(options = {}) {
   if (event.type === "edit" && event.path && (!mayReadSource(cwd, event.path, config.envFile) || !inScope(event.path, config.include))) return inert();
   if (event.type === "user" && !String(event.text || "").trim()) return inert();
   if (event.type === "edit" && !event.path && !event.contents && !event.diff) return inert();
-  if (event.type === "deeper" && !String(event.target || "").trim()) return inert();
+  if ((event.type === "deeper" || event.type === "remove") && !String(event.target || "").trim()) return inert();
 
   const adapter = adapterFor(config.flavor);
   if (!adapter) {
@@ -145,6 +147,8 @@ export async function handleHook(options = {}) {
   const chooser = options.chooser || createChooser(config, { record: (usage) => selectorUsage.push(usage) });
 
   if (event.type === "catchup") return runCatchupEvent({ cwd, config, started });
+  if (event.type === "remove") return runRemoveEvent({ cwd, config, target: String(event.target || "").trim(), started });
+  if (event.type === "restore") return runRestoreEvent({ cwd, target: String(event.target || "").trim() || null });
   if (event.type === "turn-end") return runTurnEnd({ cwd, config, adapter, chooser, selectorUsage, started, timeoutMs, options });
   // With turn-end review, single edits wait for the end of the turn.
   if (event.type === "edit" && config.review === "turn") return inert();
@@ -407,6 +411,38 @@ async function runCatchupEvent({ cwd, config, started }) {
     saveCatchup(cwd, { state: "failed", error: message, message: `Catch-up failed: ${message}` });
     console.error(`smartypants: catch-up failed (${message})`);
     return { exitCode: 0, inert: false, adapterInvoked: true, request: null, error: message, designChanged: false };
+  }
+}
+
+/** The reader removed a box (remove.js): one explainer call; the canvas reads progress from removals.json. */
+async function runRemoveEvent({ cwd, config, target, started }) {
+  console.error(`smartypants flavor=${config.flavor} kind=remove target=${target}`);
+  const name = loadDesign(cwd).nodes.find((n) => n.id === target)?.name || target;
+  saveRemovalStatus(cwd, { state: "running", id: target, message: `Removing ${name}…` });
+  try {
+    const { record, usage } = await withBuilderGuard(() => runRemove({ root: cwd, nodeId: target }));
+    const builder = { inputTokens: usage?.inputTokens || 0, outputTokens: usage?.outputTokens || 0, cost: usage?.cost || 0, model: usage?.model || null, elapsedMs: usage?.elapsedMs || 0 };
+    recordTurn(cwd, { kind: "remove", action: "remove", reason: "reader", via: "local", selector: [], builder, builderCalls: 1, ms: Date.now() - started, target });
+    saveRemovalStatus(cwd, { state: "done", id: target, message: `Removed ${record.name}; its job is now part of ${record.ownerName}` });
+    return { exitCode: 0, inert: false, adapterInvoked: true, request: null, error: null, designChanged: true, removal: record };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    saveRemovalStatus(cwd, { state: "failed", id: target, error: message, message: `Could not remove ${name}: ${message}` });
+    console.error(`smartypants: remove failed (${message})`);
+    return { exitCode: 0, inert: false, adapterInvoked: true, request: null, error: message, designChanged: false };
+  }
+}
+
+/** Undo of a removal: no model call; the box and its arrows come back as they were. */
+function runRestoreEvent({ cwd, target }) {
+  try {
+    const { record } = restoreLastRemoval({ root: cwd, nodeId: target });
+    saveRemovalStatus(cwd, { state: "done", id: record.id, message: `Brought back ${record.name}` });
+    return { exitCode: 0, inert: false, adapterInvoked: false, request: null, error: null, designChanged: true, removal: record };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    saveRemovalStatus(cwd, { state: "failed", id: target, error: message, message: `Could not undo the removal: ${message}` });
+    return { exitCode: 0, inert: false, adapterInvoked: false, request: null, error: message, designChanged: false };
   }
 }
 
